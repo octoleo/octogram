@@ -38,6 +38,16 @@ smoke() {
     [[ $("$exe" --version) == "octogram $version" ]]
     "$exe" --state-dir "$state" doctor
     [[ $("$exe" --state-dir "$state" token list) == '[]' ]]
+    # Let the bundled native library initialize a fresh database. There is no
+    # phone number or user session. The service must stop before binding HTTP.
+    if TELEGRAM_API_ID=12345 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
+        OCTOGRAM_DB_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+        timeout 45 "$exe" --state-dir "$state" serve --listen 127.0.0.1:0 >"$work/startup" 2>&1; then
+        echo "Service unexpectedly started without Telegram authorization" >&2
+        exit 1
+    fi
+    grep -q 'Telegram login required' "$work/startup"
+    test -d "$state/db"
 }
 
 apt-get install -y --no-install-recommends "./$deb"

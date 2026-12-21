@@ -123,6 +123,23 @@ fn receipt(chat: i64, msg: &Value) -> Result<Value, Error> {
     Ok(json!({"chat_id":chat.to_string(), "id":message_id(chat, msg)?.to_string()}))
 }
 
+/// Resolve the target first. TDLib can otherwise silently ignore a reply
+/// or treat a request to revoke a message as a local-only deletion.
+async fn target(t: &dyn Telegram, chat: i64, mid: i64, permission: &str) -> Result<Value, Error> {
+    let message = crate::read::raw_message(t, chat, mid).await?;
+    let properties = call(
+        t,
+        json!({
+            "@type":"getMessageProperties", "chat_id":chat, "message_id":mid
+        }),
+    )
+    .await?;
+    if properties[permission] != true {
+        return Err(Error::Forbidden);
+    }
+    Ok(message)
+}
+
 async fn deliver(
     t: &dyn Telegram,
     chat: i64,
@@ -130,11 +147,23 @@ async fn deliver(
     reply_to: Option<i64>,
     topic: Option<i32>,
 ) -> Result<Value, Error> {
-    if reply_to.is_some_and(|mid| !valid_id(mid)) {
-        return Err(Error::Invalid);
-    }
+    let topic = if let Some(mid) = reply_to {
+        let message = target(t, chat, mid, "can_be_replied").await?;
+        if !message["ephemeral_content"].is_null() {
+            return Err(Error::Invalid);
+        }
+        let parent = &message["topic_id"];
+        if let Some(tid) = topic {
+            if parent["@type"] != "messageTopicForum" || parent["forum_topic_id"] != tid {
+                return Err(Error::Invalid);
+            }
+        }
+        // Use TDLib's own topic descriptor for a reply, including media.
+        Some(parent.clone())
+    } else {
+        topic.map(|tid| json!({"@type":"messageTopicForum","forum_topic_id":tid}))
+    };
     let reply = reply_to.map(|mid| json!({"@type":"inputMessageReplyToMessage","message_id":mid}));
-    let topic = topic.map(|tid| json!({"@type":"messageTopicForum","forum_topic_id":tid}));
     // An update can arrive before the request future wakes up.
     let updates = t.subscribe();
     let msg = call(
@@ -194,14 +223,13 @@ async fn wait_for_send(
 }
 
 pub async fn edit(t: &dyn Telegram, id: i64, mid: i64, body: Edit) -> Result<Value, Error> {
-    if !valid_id(mid) {
-        return Err(Error::Invalid);
-    }
+    let content = text_content(&body.text)?;
+    target(t, id, mid, "can_be_edited").await?;
     let msg = call(
         t,
         json!({
             "@type":"editMessageText", "chat_id":id, "message_id":mid,
-            "input_message_content":text_content(&body.text)?
+            "input_message_content":content
         }),
     )
     .await?;
@@ -219,9 +247,7 @@ async fn expect_ok(t: &dyn Telegram, request: Value) -> Result<(), Error> {
 }
 
 pub async fn delete(t: &dyn Telegram, id: i64, mid: i64) -> Result<(), Error> {
-    if !valid_id(mid) {
-        return Err(Error::Invalid);
-    }
+    target(t, id, mid, "can_be_deleted_for_all_users").await?;
     expect_ok(
         t,
         json!({
@@ -339,6 +365,13 @@ mod tests {
     async fn sending_waits_for_matching_final_id_even_if_update_precedes_response() {
         let t = Fake::new(|request, events| {
             assert_eq!(request["chat_id"], -20);
+            if request["@type"] == "getMessage" {
+                return json!({"id":9,"chat_id":-20,"topic_id":{"@type":"messageTopicForum","forum_topic_id":8}});
+            }
+            if request["@type"] == "getMessageProperties" {
+                assert_eq!(request["message_id"], 9);
+                return json!({"can_be_replied":true});
+            }
             assert_eq!(request["topic_id"]["forum_topic_id"], 8);
             assert_eq!(request["reply_to"]["message_id"], 9);
             assert_eq!(request["input_message_content"]["text"]["text"], "hi");
@@ -364,6 +397,32 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result, json!({"chat_id":"-20","id":"12"}));
+    }
+
+    #[tokio::test]
+    async fn invalid_replies_and_local_only_deletions_never_reach_mutations() {
+        let t = Fake::new(|request, _| {
+            let mid = request["message_id"].as_i64().unwrap();
+            match request["@type"].as_str().unwrap() {
+                "getMessage" if mid == 1 => json!({"@type":"error","code":404}),
+                "getMessage" => {
+                    json!({"id":mid,"chat_id":-20,"topic_id":{"@type":"messageTopicForum","forum_topic_id":8}})
+                }
+                "getMessageProperties" => {
+                    json!({"can_be_replied":mid!=2,"can_be_deleted_for_all_users":false})
+                }
+                _ => panic!("unexpected mutation"),
+            }
+        });
+        for mid in [1, 2, 3] {
+            let body = Send {
+                text: "reply".into(),
+                reply_to: Some(mid.to_string()),
+                topic_id: Some("9".into()),
+            };
+            assert!(send(&t, -20, body).await.is_err());
+        }
+        assert_eq!(delete(&t, -20, 3).await, Err(Error::Forbidden));
     }
 
     #[tokio::test]
@@ -427,6 +486,10 @@ mod tests {
         let t = Fake::new(|r, _| {
             assert_eq!(r["chat_id"], -20);
             match r["@type"].as_str().unwrap() {
+                "getMessage" => return json!({"id":88,"chat_id":-20}),
+                "getMessageProperties" => {
+                    return json!({"can_be_deleted_for_all_users":true,"can_be_edited":true})
+                }
                 "editMessageText" => {
                     assert_eq!(r["message_id"], 88);
                     assert_eq!(r["input_message_content"]["text"]["text"], "updated");

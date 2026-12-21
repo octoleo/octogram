@@ -34,14 +34,15 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 curl --disable --fail --silent --show-error --location --proto '=https' \
     --proto-redir '=https' --output "$work/key" "$feed/repository.key"
-gpg --no-options --batch --homedir "$work" --import "$work/key"
-fingerprint=$(gpg --no-options --batch --homedir "$work" --with-colons --list-keys |
+gpg_cmd=(gpg --no-options --batch --homedir "$work" --no-default-keyring --keyring "$work/registry.gpg")
+"${gpg_cmd[@]}" --output "$work/registry.gpg" --dearmor "$work/key"
+fingerprint=$("${gpg_cmd[@]}" --with-colons --list-keys |
     awk -F: '$1=="pub"{p=1} $1=="fpr" && p{print $10; p=0}')
 if [[ $fingerprint != D7AACCAC6EDB97EF1906EB46248D29AAC16BBD7F ]]; then
     echo 'Unexpected signing key. Stopping before installing the source.' >&2
     exit 1
 fi
-gpg --no-options --batch --homedir "$work" --export "$fingerprint" > "$work/key.gpg"
+"${gpg_cmd[@]}" --export "$fingerprint" > "$work/key.gpg"
 test -s "$work/key.gpg"
 sudo install -Dm644 "$work/key.gpg" /etc/apt/keyrings/vdm-octoleo.gpg
 sudo tee /etc/apt/sources.list.d/vdm-octoleo.sources >/dev/null <<EOF

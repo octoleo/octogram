@@ -273,11 +273,13 @@ impl Oidc {
                 .scope
                 .as_deref()
                 .context("missing access token scope")?;
+            // RFC 6749 section 3.3 permits printable ASCII scope tokens
+            // excluding quotes and backslashes, separated by one space.
             ensure!(
-                !scope.trim().is_empty()
-                    && scope
+                scope.split(' ').all(|name| !name.is_empty()
+                    && name
                         .bytes()
-                        .all(|b| matches!(b, b' '..=b'!' | b'#'..=b'[' | b']'..=b'~')),
+                        .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))),
                 "invalid access token scope"
             );
         }

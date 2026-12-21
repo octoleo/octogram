@@ -1,2 +1,97 @@
-# octogram
-Octoleo Client API for Telegram
+# OctoGram
+
+Give a PHP script or JavaScript service read-only access to one Telegram feed, or authorize an application to publish to specific chats. OctoGram runs a Telegram **user account** through [TDLib](https://core.telegram.org/tdlib) and exposes a Rust/Axum REST API. No bot token is required. This is an independent client that uses the Telegram API.
+
+[Install with APT](docs/apt.md) · [API reference](docs/api.md) · [Permissions](docs/permissions.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
+
+## 1. Install
+
+**Ubuntu 24.04 or 26.04, amd64.** Once the first release is published, use the OctoLeo VDM feed. If you already receive OctoVault or JoomChecker from this feed, run the following commands. Otherwise [add the signing key and repository once](docs/apt.md#add-the-repository-once).
+
+```bash
+sudo apt update
+sudo apt install octogram
+octogram doctor
+```
+
+**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its `SHA256SUMS-ubuntu…` manifest from [Releases](https://github.com/octoleo/octogram/releases). Both formats include TDLib. For example, to install the first Noble package from the directory containing your two downloads, run the following.
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS-ubuntu24.04 &&
+sudo apt install ./octogram_0.1.0_ubuntu24.04_amd64.deb
+```
+
+For the archive, verify the matching manifest, extract into its own directory, and run `./octogram doctor` there. Keep the adjacent `lib/` folder. The systemd user unit is included in the Debian package.
+
+**Cargo or a checkout.** For a pre-release build, check out this branch and follow the [source installation guide](docs/tdlib.md). It builds the pinned TDLib library, then installs the Rust binary with `cargo install --path . --locked`. Cargo installations need a separate TDLib installation. After a release, you can also use `cargo install --git https://github.com/octoleo/octogram --tag v0.1.0 --locked` or, after publication to crates.io, `cargo install octogram --locked`.
+
+## 2. Connect Telegram
+
+Run all OctoGram commands as the **same ordinary Linux user**. Obtain your own API ID and hash under [Telegram API development tools](https://my.telegram.org/apps). You need an existing Telegram account.
+
+```bash
+octogram setup
+octogram chats
+```
+
+Setup prompts for your API ID and hash, generates a database key, then asks for your phone number with country code, the Telegram login code and any required second factor. Hidden input stays blank as you type. OctoGram reuses the session on later starts. Never send login codes, the hash or session files to a consumer.
+
+Find the chat you want in the JSON list. Use its **signed numeric ID** including any leading minus sign. For a longer list, run `octogram chats --limit 500`. Each invocation covers the main and archived lists. Telegram allows one running OctoGram process to own this session directory at a time. Stop the service before running `chats`, `login` or `setup`. The token commands work while it runs.
+
+## 3. Start the API
+
+On the APT or Debian installation, run the following as the same user.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now octogram.service
+curl -fsS http://127.0.0.1:8787/healthz
+```
+
+A healthy service returns `{"status":"ready"}`. To run it in the foreground instead, use `octogram serve` and keep that terminal open. The default address is loopback only. See [operation and security](docs/operations.md) for systemd, remote HTTPS, state protection and troubleshooting.
+
+## 4. Read one chat
+
+This Bash example issues a one-hour token for one chat. It can read messages and download attachments. It cannot list other chats or post anything.
+
+```bash
+read -rp 'Chat ID from octogram chats: ' chat
+token=$(octogram token create --name first-feed --chat "$chat" \
+  --scope messages:read,media:read --expires 1h)
+printf 'Authorization: Bearer %s\n' "$token" | \
+  curl --fail-with-body --silent --show-error --header @- \
+  "http://127.0.0.1:8787/v1/chats/$chat/messages?limit=10"
+unset token
+```
+
+Use the returned `next_before` as `before` to fetch the next page. To restrict the result to audio files, add `&kind=audio`. For working integrations, see the [PHP and JavaScript clients](examples/README.md).
+
+Run `octogram token list` to see grant IDs and `octogram token revoke 1` to revoke grant 1. Each secret is printed only at creation. Store long-lived tokens in a server-side secret store.
+
+**Use an identity provider.** Follow the [OIDC setup](docs/oidc.md) to use signed OAuth access tokens, CLI device login and per-subject chat grants. Set `OCTOGRAM_OIDC_ONLY=true` on the service to reject all local tokens. Both modes require explicit permissions. Local tokens work without configuring a provider.
+
+## What the API covers
+
+- Read cloud conversations, groups and channels. Search, paginate, inspect sender profiles when available and download permitted media.
+- Send text and files, reply in a chat or forum topic, edit text and delete messages. Rename chats, change descriptions and manage bans within Telegram's own permissions.
+- Subscribe to chat-specific change events. Use the [permission matrix](docs/permissions.md) to authorize each action separately.
+- Review the [OpenAPI definition](docs/openapi.yaml) and [channel display requirements](docs/channel-display.md) before building a user interface.
+
+OctoGram deliberately exposes a defined set of operations. Existing device-only Secret Chats are unavailable. Protected content is redacted. Bot creation and bot-token rotation stay with [BotFather](https://t.me/BotFather). An OctoGram bearer token only grants access to this API.
+
+## Development
+
+The local integration tests use a C compiler, Bash, jq, curl, Debian packaging tools, PHP 8.1+ with cURL and Node.js 20+. They run without Telegram or identity-provider credentials.
+
+```bash
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+bash tests/cli.sh
+bash tests/apt.sh
+```
+
+The CLI test uses a local TDLib fixture. The [native smoke test](docs/tdlib.md) opens the real JSON library without Telegram credentials. See [release instructions](docs/releases.md) for GitHub, VDM APT and crates.io.
+
+OctoGram is licensed under [Apache-2.0](LICENSE). Bundled TDLib uses the [Boost Software License 1.0](https://github.com/tdlib/td/blob/master/LICENSE_1_0.txt).
