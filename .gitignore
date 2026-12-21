@@ -1,0 +1,7 @@
+/target/
+.env
+.env.*
+/.octogram/
+/.codex/
+*.sqlite3*
+*.session*
