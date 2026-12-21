@@ -1,7 +1,6 @@
 //! One TDLib client per process. Only the receiver thread calls td_receive.
 //! No Telegram credentials or raw protocol errors are written to the log.
 use anyhow::{bail, ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use libloading::Library;
 use serde_json::{json, Value};
 use std::{
@@ -281,8 +280,12 @@ impl Td {
         Ok(td)
     }
 
-    pub async fn connect(dir: &Path, interactive: bool) -> Result<Self> {
-        let parameters = parameters(dir)?;
+    pub async fn connect(
+        dir: &Path,
+        credentials: crate::config::Credentials,
+        interactive: bool,
+    ) -> Result<Self> {
+        let parameters = parameters(dir, credentials)?;
         let td = Self::open()?;
         let states = td.dispatch.auth.subscribe();
         if let Err(error) = td.login(states, parameters, interactive).await {
@@ -394,25 +397,8 @@ impl crate::Telegram for Td {
     }
 }
 
-fn parameters(dir: &Path) -> Result<Value> {
-    let api_id: i32 = env::var("TELEGRAM_API_ID")
-        .ok()
-        .context("TELEGRAM_API_ID is required")?
-        .parse()
-        .context("invalid TELEGRAM_API_ID")?;
-    ensure!(api_id > 0, "invalid TELEGRAM_API_ID");
-    let hash = env::var("TELEGRAM_API_HASH")
-        .ok()
-        .context("TELEGRAM_API_HASH is required")?;
-    ensure!(!hash.trim().is_empty(), "TELEGRAM_API_HASH is required");
-    let key = env::var("OCTOGRAM_DB_KEY")
-        .ok()
-        .context("OCTOGRAM_DB_KEY is required")?;
-    ensure!(
-        matches!(STANDARD.decode(&key), Ok(raw) if raw.len() == 32),
-        "OCTOGRAM_DB_KEY must be 32 bytes encoded as standard base64"
-    );
-
+fn parameters(dir: &Path, credentials: crate::config::Credentials) -> Result<Value> {
+    let crate::config::Credentials { api_id, hash, key } = credentials;
     for path in [dir.to_owned(), dir.join("db"), dir.join("files")] {
         fs::DirBuilder::new()
             .recursive(true)

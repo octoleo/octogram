@@ -58,8 +58,13 @@ fn save_new(root: &Path, name: &str, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Run exclusively on the initial thread before starting the async runtime.
-pub fn credentials(root: &Path, setup: bool) -> Result<()> {
+pub struct Credentials {
+    pub api_id: i32,
+    pub hash: String,
+    pub key: String,
+}
+
+pub fn credentials(root: &Path, setup: bool) -> Result<Credentials> {
     let path = root.join("credentials.json");
     let values = if let Some(saved) = read_private(&path)? {
         serde_json::from_str::<serde_json::Value>(&saved).context("Invalid credentials.json")?
@@ -96,18 +101,28 @@ pub fn credentials(root: &Path, setup: bool) -> Result<()> {
     } else {
         serde_json::Value::Null
     };
-    for name in ["TELEGRAM_API_ID", "TELEGRAM_API_HASH", "OCTOGRAM_DB_KEY"] {
-        if env::var_os(name).is_none() {
-            let value = values[name].as_str().context(
+    let get = |name: &str| -> Result<String> {
+        let value = env::var(name)
+            .ok()
+            .or_else(|| values[name].as_str().map(str::to_owned))
+            .context(
                 "Run octogram setup first or supply all Telegram settings in the environment",
             )?;
-            ensure!(!value.contains('\0'), "Invalid credential");
-            env::set_var(name, value);
-        }
-    }
-    Ok(())
+        ensure!(!value.is_empty() && !value.contains('\0'), "Invalid {name}");
+        Ok(value)
+    };
+    let api_id = get("TELEGRAM_API_ID")?
+        .parse()
+        .context("Invalid TELEGRAM_API_ID")?;
+    ensure!(api_id > 0, "Invalid TELEGRAM_API_ID");
+    let hash = get("TELEGRAM_API_HASH")?;
+    let key = get("OCTOGRAM_DB_KEY")?;
+    ensure!(
+        STANDARD.decode(&key).is_ok_and(|k| k.len() == 32),
+        "OCTOGRAM_DB_KEY must be 32 bytes encoded as standard base64"
+    );
+    Ok(Credentials { api_id, hash, key })
 }
-
 /// Keeping old grants while switching accounts could expose a different
 /// conversation under the same numeric Telegram chat ID.
 pub fn pin_account(root: &Path, id: i64) -> Result<()> {

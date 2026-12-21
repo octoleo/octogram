@@ -42,6 +42,7 @@ done
 "$binary" chats | jq -e 'map([.id,.type,.archived]) ==
     [["-42","group",false],["314","private",true]]' >/dev/null
 
+touch "$work/server"
 # Ask the kernel for an unused loopback port, including on parallel CI runs.
 "$binary" serve --listen 127.0.0.1:0 >"$work/server" 2>&1 &
 pid=$!
@@ -71,6 +72,14 @@ token=$("$binary" token create --name feed --chat -42 --scope messages:read --ex
 request 200 '/v1/chats/-42/messages?limit=1'
 jq -e '.data[0] | .chat_id == "-42" and .text == "hello" and .sender.name == "Reader"' "$work/body" >/dev/null
 if grep -q 'private-number' "$work/body"; then exit 1; fi
+# Use both published examples against the same real Axum listener.
+(
+    export OCTOGRAM_URL="http://$listen" OCTOGRAM_CHAT=-42 OCTOGRAM_TOKEN="$token"
+    export OCTOGRAM_KIND=all OCTOGRAM_PAGES=1
+    unset OCTOGRAM_DOWNLOAD_DIR
+    php "$root/examples/feed.php" | jq -e '.data[0].text == "hello" and .next_before == "17"' >/dev/null
+    node "$root/examples/feed.mjs" | jq -e '.data[0].text == "hello" and .next_before == "17"' >/dev/null
+)
 request 403 /v1/chats/314/messages
 request 403 /v1/chats/-42/messages --json '{"text":"denied"}'
 id=$("$binary" token list | jq -er '.[] | select(.name == "feed") | .id')

@@ -36,7 +36,17 @@ OCTOGRAM_EXPECT_TDLIB_VERSION=1.8.72 cargo test --locked native_tdlib -- --ignor
 The doctor command asks TDLib for its version and closes the client. The
 native test repeats that cycle and checks the version. Neither needs a
 Telegram account. Keep `OCTOGRAM_TDLIB` set to the printed absolute path for
-future launches. For a systemd user service, set it in the service environment.
+future launches. Alternatively, keep a private copy next to Cargo's installation
+so OctoGram finds it automatically after a new login.
+
+```bash
+install -Dm755 "$OCTOGRAM_TDLIB" "${CARGO_HOME:-$HOME/.cargo}/lib/octogram/libtdjson.so"
+unset OCTOGRAM_TDLIB
+octogram doctor
+```
+
+Repeat the copy when the pinned revision changes. For a systemd user service,
+you can also set the absolute library path in the service environment.
 
 The explicit library path takes precedence over a bundled library.
 Use only a trusted library. If you switch to a prebuilt release, unset
@@ -68,6 +78,7 @@ sudo apt-get update
 sudo bash scripts/test-package.sh "$VERSION_ID"
 ```
 
-This installs the Debian package through APT, runs the native and token
-checks, purges the package, then tests the standalone archive. It refuses
+This installs the Debian package through APT, verifies that TDLib initializes
+a fresh database and refuses unauthenticated startup, runs the token checks,
+purges the package, then tests the standalone archive. It refuses
 to replace an existing OctoGram installation.

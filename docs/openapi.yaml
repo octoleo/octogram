@@ -1,0 +1,512 @@
+openapi: 3.1.0
+info:
+  title: OctoGram
+  version: 0.1.0
+  description: |
+    Each instance serves one Telegram user. The operator grants exact chat IDs
+    and permissions through the CLI. Telegram also enforces the user's rights.
+    Pass identifiers unchanged as decimal strings. Use HTTPS off loopback.
+    JSON requests are limited to 64 KiB. If a send times out, check history
+    before retrying because Telegram may already have accepted it.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local default
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      operationId: health
+      summary: Check Telegram session readiness
+      security: []
+      responses:
+        '200':
+          description: Telegram session ready
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, const: ready}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/chats:
+    get:
+      operationId: listChats
+      summary: List accessible chats on this grant
+      description: Requires chats:read.
+      responses:
+        '200':
+          description: Available chats without message previews
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: {type: array, items: {$ref: '#/components/schemas/Chat'}}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+    get:
+      operationId: getChat
+      summary: Get a chat
+      description: Requires chats:read.
+      responses:
+        '200':
+          description: Chat metadata
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Chat'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      operationId: changeChat
+      summary: Change one group or channel setting
+      description: Requires chats:manage. An empty description clears it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              maxProperties: 1
+              properties:
+                title: {type: string, minLength: 1, maxLength: 128, pattern: '\S'}
+                description: {type: string, maxLength: 255}
+      responses:
+        '204': {$ref: '#/components/responses/Done'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}/members/{user}:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+      - name: user
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/PositiveId'}
+    patch:
+      operationId: moderateMember
+      summary: Ban or unban a user
+      description: |
+        Requires members:manage. A ban additionally requires messages:delete
+        because Telegram can remove the member's previous messages.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action: {type: string, enum: [ban, unban]}
+      responses:
+        '204': {$ref: '#/components/responses/Done'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}/messages:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+    get:
+      operationId: listMessages
+      summary: Read or search a conversation, newest first
+      description: |
+        Requires messages:read. Keep the same filters and pass next_before as
+        before until the cursor is null. Telegram can return short pages.
+      parameters:
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 30}
+        - name: before
+          in: query
+          description: Exclusive cursor from the previous page. Omit on the first request.
+          schema: {$ref: '#/components/schemas/PositiveId'}
+        - name: q
+          in: query
+          description: Search text up to 1024 UTF-8 bytes.
+          schema: {type: string, maxLength: 1024}
+        - name: kind
+          in: query
+          description: Omit to include all message types.
+          schema: {type: string, enum: [audio, document, photo, video, voice]}
+      responses:
+        '200':
+          description: Message page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_before]
+                properties:
+                  data: {type: array, items: {$ref: '#/components/schemas/Message'}}
+                  next_before: {$ref: '#/components/schemas/OptionalId'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: sendMessage
+      summary: Send text or reply in this chat
+      description: Requires messages:send. Link previews are disabled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text]
+              properties:
+                text: {$ref: '#/components/schemas/Text'}
+                reply_to: {$ref: '#/components/schemas/OptionalId'}
+                topic_id:
+                  description: Positive 32-bit forum topic ID as a string.
+                  $ref: '#/components/schemas/OptionalId'
+            example: {text: 'Meeting starts at noon.', reply_to: '1048576'}
+      responses:
+        '201': {$ref: '#/components/responses/Receipt'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}/messages/{mid}:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+      - {$ref: '#/components/parameters/Message'}
+    get:
+      operationId: getMessage
+      summary: Get one message
+      description: Requires messages:read.
+      responses:
+        '200':
+          description: Message in this chat
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Message'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      operationId: editMessage
+      summary: Replace the text of a message
+      description: Requires messages:edit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text]
+              properties:
+                text: {$ref: '#/components/schemas/Text'}
+      responses:
+        '200': {$ref: '#/components/responses/Receipt'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: deleteMessage
+      summary: Request deletion for everyone
+      description: Requires messages:delete.
+      responses:
+        '204': {$ref: '#/components/responses/Done'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}/messages/{mid}/media:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+      - {$ref: '#/components/parameters/Message'}
+    get:
+      operationId: downloadMedia
+      summary: Download an attachment
+      description: Requires media:read. Restricted content cannot be downloaded.
+      responses:
+        '200': {$ref: '#/components/responses/Download'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}/media:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+    post:
+      operationId: sendMedia
+      summary: Send an attachment with an optional caption
+      description: |
+        Requires messages:send and media:send. Upload one nonempty file up to
+        50 MiB. Use a plain filename up to 200 UTF-8 bytes. Telegram may impose
+        lower limits for individual media types.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [file]
+              properties:
+                file: {type: string, format: binary}
+                kind: {type: string, enum: [document, audio, photo, video], default: document}
+                caption: {type: string, maxLength: 1024}
+                reply_to: {$ref: '#/components/schemas/PositiveId'}
+      responses:
+        '201': {$ref: '#/components/responses/Receipt'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}/events:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+    get:
+      operationId: subscribe
+      summary: Stream message changes over server-sent events
+      description: |
+        Requires events:read and messages:read. Each data field contains one
+        JSON Change. Refetch affected messages by ID and refresh history on
+        resync or reconnection. The stream ends when authorization lapses.
+      responses:
+        '200':
+          description: SSE with keep-alive comments and no replay
+          content:
+            text/event-stream:
+              schema: {type: string}
+              x-event-data-schema: {$ref: '#/components/schemas/Change'}
+              example: |
+                data: {"type":"new","chat_id":"-1001234567890","message_ids":["1048576"]}
+
+                data: {"type":"resync"}
+
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}/sponsors:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+    get:
+      operationId: listSponsors
+      summary: Retrieve current sponsored messages for a channel
+      description: Requires messages:read. Fetching does not record an impression.
+      responses:
+        '200':
+          description: Sponsored messages with placement rules
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages_between, data]
+                properties:
+                  messages_between:
+                    type: integer
+                    minimum: 0
+                    description: Minimum posts between ads. Zero means one after the last post.
+                  data: {type: array, items: {$ref: '#/components/schemas/SponsoredMessage'}}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}/sponsors/{mid}:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+      - {$ref: '#/components/parameters/Sponsor'}
+    post:
+      operationId: reportSponsor
+      summary: Report a genuine impression or click
+      description: |
+        Requires sponsors:report. Report a view only after the entire text
+        is visible. Media clicks require an attachment and fullscreen clicks
+        require a video.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action: {type: string, enum: [view, click]}
+                is_media_click: {type: boolean, default: false}
+                from_fullscreen: {type: boolean, default: false}
+              if: {properties: {action: {const: view}}}
+              then:
+                properties:
+                  is_media_click: {const: false}
+                  from_fullscreen: {const: false}
+      responses:
+        '204': {$ref: '#/components/responses/Done'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}/sponsors/{mid}/media:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+      - {$ref: '#/components/parameters/Sponsor'}
+    get:
+      operationId: downloadSponsorMedia
+      summary: Download an attachment from a current sponsored message
+      description: Requires media:read.
+      responses:
+        '200': {$ref: '#/components/responses/Download'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/chats/{id}/sponsors/{mid}/photo:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+      - {$ref: '#/components/parameters/Sponsor'}
+    get:
+      operationId: downloadSponsorPhoto
+      summary: Download the sponsor's profile photo
+      description: Requires media:read.
+      responses:
+        '200': {$ref: '#/components/responses/Download'}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: |
+        Use an opaque og_ token from octogram token create or an RS256 at+jwt
+        access token from the configured OIDC provider. OIDC-only mode rejects
+        local tokens. The issuer and subject need an active local grant. Only
+        scopes shared by the access token and grant are effective. ID tokens
+        are rejected. Send exactly one Authorization header.
+  parameters:
+    Chat:
+      name: id
+      in: path
+      required: true
+      description: Signed chat ID from octogram chats.
+      schema: {$ref: '#/components/schemas/ChatId'}
+    Message:
+      name: mid
+      in: path
+      required: true
+      description: TDLib message ID returned by OctoGram for this chat.
+      schema: {$ref: '#/components/schemas/PositiveId'}
+    Sponsor:
+      name: mid
+      in: path
+      required: true
+      description: Current sponsored message ID returned by listSponsors.
+      schema: {$ref: '#/components/schemas/PositiveId'}
+  responses:
+    Done:
+      description: Operation completed with no response body
+    Receipt:
+      description: Confirmed message identifiers
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [chat_id, id]
+            properties:
+              chat_id: {$ref: '#/components/schemas/ChatId'}
+              id: {$ref: '#/components/schemas/PositiveId'}
+    Download:
+      description: Complete attachment bytes
+      headers:
+        Content-Disposition:
+          schema: {type: string, const: attachment}
+        Content-Length:
+          schema: {type: integer, minimum: 0}
+      content:
+        application/octet-stream:
+          schema: {type: string, format: binary}
+    Error:
+      description: |
+        Invalid request (400 or 422), invalid token (401), forbidden (403),
+        missing resource (404), unsupported method (405), body too large (413),
+        unsupported media type (415), rate limit (429), Telegram error (502)
+        or unavailable service (503).
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code]
+                properties:
+                  code:
+                    type: string
+                    enum: [invalid_token, access_denied, invalid_request, not_found,
+                      method_not_allowed, payload_too_large, unsupported_media_type,
+                      rate_limited, telegram_error, service_unavailable]
+          example: {error: {code: access_denied}}
+  schemas:
+    ChatId:
+      type: string
+      pattern: '^-?[1-9][0-9]*$'
+      examples: ['-1001234567890']
+    PositiveId:
+      type: string
+      pattern: '^[1-9][0-9]*$'
+      examples: ['1048576']
+    OptionalId:
+      type: [string, 'null']
+      pattern: '^[1-9][0-9]*$'
+    Text:
+      type: string
+      minLength: 1
+      maxLength: 4096
+      pattern: '\S'
+      description: Plain text without NUL characters.
+    Chat:
+      type: object
+      required: [id, title, type]
+      properties:
+        id: {$ref: '#/components/schemas/ChatId'}
+        title: {type: [string, 'null']}
+        type: {type: string, enum: [private, group, supergroup, channel]}
+    Message:
+      type: object
+      description: Restricted messages omit their content and sender by returning null.
+      required: [id, chat_id, type, date, edit_date, outgoing, reply_to, topic_id, sender, author_signature, text, caption, media]
+      properties:
+        id: {$ref: '#/components/schemas/PositiveId'}
+        chat_id: {$ref: '#/components/schemas/ChatId'}
+        type: {type: string, enum: [text, audio, document, photo, video, voice, video_note, animation, restricted, other]}
+        date: {type: [integer, 'null'], description: Unix seconds}
+        edit_date: {type: [integer, 'null'], description: Unix seconds or zero if never edited}
+        outgoing: {type: [boolean, 'null']}
+        reply_to: {$ref: '#/components/schemas/OptionalId'}
+        topic_id: {$ref: '#/components/schemas/OptionalId'}
+        sender: {$ref: '#/components/schemas/Sender'}
+        author_signature: {type: [string, 'null']}
+        text: {type: [string, 'null']}
+        caption: {type: [string, 'null']}
+        media: {$ref: '#/components/schemas/Media'}
+    Sender:
+      type: [object, 'null']
+      required: [id, type, name, username, profile_url]
+      properties:
+        id: {$ref: '#/components/schemas/ChatId'}
+        type: {type: string, enum: [user, chat]}
+        name: {type: [string, 'null']}
+        username: {type: [string, 'null']}
+        profile_url: {type: [string, 'null'], format: uri}
+    Media:
+      type: [object, 'null']
+      required: [size, file_name, mime_type, duration, height, width, title, performer]
+      properties:
+        size: {type: [integer, 'null'], description: Bytes}
+        file_name: {type: [string, 'null']}
+        mime_type: {type: [string, 'null']}
+        duration: {type: [integer, 'null'], description: Seconds}
+        height: {type: [integer, 'null']}
+        width: {type: [integer, 'null']}
+        title: {type: [string, 'null']}
+        performer: {type: [string, 'null']}
+    Change:
+      oneOf:
+        - type: object
+          required: [type, chat_id, message_ids]
+          properties:
+            type: {type: string, enum: [new, edited, deleted]}
+            chat_id: {$ref: '#/components/schemas/ChatId'}
+            message_ids: {type: array, items: {$ref: '#/components/schemas/PositiveId'}}
+        - type: object
+          required: [type]
+          properties:
+            type: {type: string, const: resync}
+    SponsoredMessage:
+      type: object
+      required: [id, label, type, title, button_text, additional_info, accent_color_id, text, caption, has_media, sponsor]
+      properties:
+        id: {$ref: '#/components/schemas/PositiveId'}
+        label: {type: string, enum: [sponsored, recommended]}
+        type: {type: string, enum: [text, photo, video, animation]}
+        title: {type: [string, 'null']}
+        button_text: {type: [string, 'null']}
+        additional_info: {type: [string, 'null']}
+        accent_color_id: {type: [integer, 'null']}
+        text: {type: [string, 'null']}
+        caption: {type: [string, 'null']}
+        has_media: {type: boolean}
+        sponsor:
+          type: object
+          required: [url, info, has_photo]
+          properties:
+            url: {type: string, format: uri}
+            info: {type: [string, 'null']}
+            has_photo: {type: boolean}

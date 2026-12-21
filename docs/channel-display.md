@@ -11,8 +11,8 @@ export OCTOGRAM_URL=http://127.0.0.1:8787
 export CHAT_ID=-1001234567890
 OCTOGRAM_TOKEN=$(octogram token create --name channel-display --chat "$CHAT_ID" \
   --scope messages:read,media:read,sponsors:report --expires 30d)
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $OCTOGRAM_TOKEN" \
+printf 'Authorization: Bearer %s\n' "$OCTOGRAM_TOKEN" | \
+  curl --fail --silent --show-error --header @- \
   "$OCTOGRAM_URL/v1/chats/$CHAT_ID/sponsors"
 ```
 

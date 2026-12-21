@@ -32,11 +32,16 @@ impl Telegram for Mock {
             "getMessage" => {
                 json!({"id":req["message_id"],"chat_id":chat,"can_be_saved":req["message_id"]!=19,"content":{"@type":"messageAudio","audio":{"audio":{"id":32}}}})
             }
+            "getMessageProperties" => {
+                json!({"can_be_replied":true,"can_be_deleted_for_all_users":true,"can_be_edited":true})
+            }
             "downloadFile" => {
                 json!({"id":32,"local":{"is_downloading_completed":true,"path":self.file}})
             }
             "sendMessage" | "editMessageText" => json!({"@type":"message","id":27,"chat_id":chat}),
-            "deleteMessages" | "setChatTitle" | "banChatMember" => json!({"@type":"ok"}),
+            "openChat" | "closeChat" | "deleteMessages" | "setChatTitle" | "banChatMember" => {
+                json!({"@type":"ok"})
+            }
             _ => json!({"@type":"error","code":400,"message":"privileged details"}),
         };
         Ok(result)
@@ -289,4 +294,19 @@ async fn event_stream_filters_unrelated_chats_and_rechecks_access() {
         .await
         .unwrap()
         .is_none());
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while f.mock.calls.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *f.mock.calls.lock().unwrap(),
+        vec![
+            json!({"@type":"openChat","chat_id":-7}),
+            json!({"@type":"closeChat","chat_id":-7}),
+        ]
+    );
 }
