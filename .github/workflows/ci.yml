@@ -1,0 +1,324 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish or resume GitHub and VDM APT release from main
+        type: boolean
+        default: false
+      crates_io:
+        description: Publish the released version to crates.io from main
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: octogram-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Rust, API and publisher tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq php-cli php-curl
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+      - name: Exercise local and provider access, TDLib mappings and REST routes
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked
+          bash tests/cli.sh
+          bash tests/apt.sh
+          php -l examples/feed.php
+          node --check examples/feed.mjs
+          cargo package --locked --no-verify
+
+  package:
+    name: Ubuntu ${{ matrix.ubuntu }} amd64
+    runs-on: ubuntu-24.04
+    needs: test
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['24.04', '26.04']
+    container:
+      image: ubuntu:${{ matrix.ubuntu }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      RELEASE: ${{ matrix.ubuntu }}
+    steps:
+      - name: Install native build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git gperf libssl-dev ninja-build pkg-config zlib1g-dev zstd
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Restore native library built for this Ubuntu suite
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.local/lib/octogram
+          key: tdjson-${{ matrix.ubuntu }}-${{ runner.arch }}-${{ hashFiles('scripts/build-tdlib.sh') }}
+      - name: Compile TDLib and run the native JSON test without credentials
+        run: |
+          OCTOGRAM_TDLIB="$(CMAKE_BUILD_PARALLEL_LEVEL=3 bash scripts/build-tdlib.sh)"
+          export OCTOGRAM_TDLIB
+          echo "OCTOGRAM_TDLIB=$OCTOGRAM_TDLIB" >> "$GITHUB_ENV"
+          OCTOGRAM_EXPECT_TDLIB_VERSION=1.8.72 cargo test --locked native_tdlib -- --ignored
+      - name: Test Rust, build and exercise both distribution formats
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+          bash scripts/package.sh "$RELEASE"
+          bash scripts/test-package.sh "$RELEASE"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: octogram-ubuntu${{ matrix.ubuntu }}-amd64
+          path: dist/*
+          if-no-files-found: error
+
+  release_plan:
+    name: Check release version
+    needs: package
+    if: >-
+      github.repository == 'octoleo/octogram' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag=refs/tags/v$version
+          if git show-ref --verify --quiet "$tag"; then
+            if [[ $GITHUB_EVENT_NAME == push ]]; then exit 0; fi
+            test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA"
+          fi
+          if [[ $GITHUB_EVENT_NAME == push ]] && git cat-file -e "$BEFORE:Cargo.toml" 2>/dev/null; then
+            previous=$(git show "$BEFORE:Cargo.toml" | awk -F '"' '/^version = "/ { print $2; exit }')
+            if [[ $version == "$previous" ]]; then exit 0; fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  publish_vdm:
+    name: Stage the tested release and publish to VDM
+    needs: release_plan
+    if: needs.release_plan.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: vdm-packages
+    concurrency:
+      group: octogram-publication
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.release_plan.outputs.version }}
+    outputs:
+      noble: ${{ steps.stage.outputs.noble }}
+      resolute: ${{ steps.stage.outputs.resolute }}
+      digest: ${{ steps.stage.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: octogram-ubuntu*-amd64
+          merge-multiple: true
+          path: candidate
+      - name: Pin both packages and archives to this commit, reusing the original bytes on retries
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag=v$VERSION
+          verify() {
+            (
+              cd "$1"
+              for ubuntu in 24.04 26.04; do
+                name="octogram_${VERSION}_ubuntu${ubuntu}_amd64"
+                sha256sum "$name.deb" "$name.tar.gz" | cmp - "SHA256SUMS-ubuntu$ubuntu"
+              done
+            )
+          }
+          verify candidate
+          record=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -c --arg tag "$tag" '.[] | select(.tag_name == $tag)')
+          if [[ -z $record ]]; then
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --generate-notes \
+              --title "OctoGram $VERSION" candidate/*.deb candidate/*.tar.gz candidate/SHA256SUMS-ubuntu*
+          elif [[ $(jq -r .draft <<<"$record") == true ]]; then
+            test "$(jq -r .target_commitish <<<"$record")" = "$GITHUB_SHA"
+          else
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          fi
+          gh release download "$tag" --dir release
+          verify release
+          if [[ -z $record ]]; then
+            for file in candidate/*; do cmp "$file" "release/${file##*/}"; done
+          fi
+          cd release
+          echo "noble=$(sha256sum *ubuntu24.04_amd64.deb | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "resolute=$(sha256sum *ubuntu26.04_amd64.deb | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "digest=$(sha256sum -- * | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Publish missing packages and compare public downloads
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+          VDM_PACKAGES_USER: ${{ vars.VDM_PACKAGES_USER }}
+          VDM_PACKAGES_TOKEN: ${{ secrets.VDM_PACKAGES_TOKEN }}
+        run: bash scripts/publish-vdm-debs.sh octogram "v$VERSION" release verified
+
+  verify_apt:
+    name: Install the signed Ubuntu ${{ matrix.ubuntu }} package
+    needs: [release_plan, publish_vdm]
+    runs-on: ubuntu-${{ matrix.ubuntu }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ubuntu: '24.04'
+            digest: ${{ needs.publish_vdm.outputs.noble }}
+          - ubuntu: '26.04'
+            digest: ${{ needs.publish_vdm.outputs.resolute }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the APT candidate, package digest, CLI, TDLib and purge
+        env:
+          VERSION: ${{ needs.release_plan.outputs.version }}
+          EXPECTED: ${{ matrix.digest }}
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+        shell: bash
+        run: |
+          sudo env VDM_PACKAGES_URL="$VDM_PACKAGES_URL" bash scripts/configure-vdm-apt.sh
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          test "$(LC_ALL=C apt-cache policy octogram | awk '$1 == "Candidate:" { print $2 }')" = "$VERSION"
+          mkdir downloaded
+          (cd downloaded && apt-get download "octogram=$VERSION")
+          test "$(sha256sum downloaded/*.deb | cut -d' ' -f1)" = "$EXPECTED"
+          sudo apt-get install -y --no-install-recommends "octogram=$VERSION"
+          test "$(octogram --version)" = "octogram $VERSION"
+          octogram --state-dir "$RUNNER_TEMP/installed" doctor
+          test "$(octogram --state-dir "$RUNNER_TEMP/installed" token list)" = '[]'
+          sudo apt-get purge -y octogram
+          test ! -e /usr/bin/octogram
+
+  release:
+    name: Publish the verified GitHub release
+    needs: [release_plan, publish_vdm, verify_apt]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check the staged bytes again and publish the original draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.release_plan.outputs.version }}
+          EXPECTED: ${{ needs.publish_vdm.outputs.digest }}
+        shell: bash
+        run: |
+          tag=v$VERSION
+          gh release download "$tag" --dir release
+          test "$(cd release && sha256sum -- * | sha256sum | cut -d' ' -f1)" = "$EXPECTED"
+          if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
+            test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
+            gh release edit "$tag" --draft=false --target "$GITHUB_SHA"
+          fi
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+
+  crates_io:
+    name: Publish the Rust crate on request
+    needs: [package, release]
+    if: >-
+      github.repository == 'octoleo/octogram' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && inputs.crates_io && !cancelled() &&
+      needs.package.result == 'success' && (!inputs.publish || needs.release.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the crate name, repository and version before requesting credentials
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "octogram") | .version')
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq .draft)" = false
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/v$version" --jq .sha)" = "$GITHUB_SHA"
+          body="$RUNNER_TEMP/crate.json"
+          code=$(curl --silent --show-error --retry 2 --max-time 30 --output "$body" \
+            --user-agent 'octogram-release (https://github.com/octoleo/octogram)' \
+            --write-out '%{http_code}' https://crates.io/api/v1/crates/octogram)
+          case "$code" in
+            404)
+              jq -e '.errors[] | .detail | contains("does not exist")' "$body" >/dev/null
+              echo 'initial=true' >> "$GITHUB_OUTPUT" ;;
+            200)
+              jq -e --arg v "$version" '
+                .crate.repository == "https://github.com/octoleo/octogram" and
+                (.versions | all(.num != $v))' "$body" >/dev/null ||
+                { echo 'The crate name belongs to another repository or this version is already published.' >&2; exit 1; }
+              echo 'initial=false' >> "$GITHUB_OUTPUT" ;;
+            *) echo "crates.io lookup failed (HTTP $code)." >&2; exit 1 ;;
+          esac
+          cargo publish --locked --dry-run
+      - name: Request a short-lived trusted publishing credential
+        if: steps.check.outputs.initial == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - name: Publish the locked source package
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.check.outputs.initial == 'true' && secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: |
+          : "${CARGO_REGISTRY_TOKEN:?The first publish needs a crates-io environment CARGO_REGISTRY_TOKEN}"
+          cargo publish --locked

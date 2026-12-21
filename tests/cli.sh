@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Run after cargo build --locked. The CLI, storage and HTTP server are real.
+set -euo pipefail
+umask 077
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+binary="${CARGO_TARGET_DIR:-$root/target}/debug/octogram"
+work=$(mktemp -d)
+pid=
+cleanup() {
+    if [[ -n $pid ]]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+unset OCTOGRAM_OIDC_ISSUER OCTOGRAM_OIDC_AUDIENCE OCTOGRAM_OIDC_ONLY
+unset TELEGRAM_API_ID TELEGRAM_API_HASH OCTOGRAM_DB_KEY
+export OCTOGRAM_TDLIB="$work/tdjson.so" OCTOGRAM_STATE_DIR="$work/state" OCTOGRAM_FIXTURE=ready
+cc -shared -fPIC -pthread -Wall -Wextra -Werror "$root/tests/tdjson.c" -o "$OCTOGRAM_TDLIB"
+[[ $("$binary" doctor) == 'TDLib fixture ready' ]]
+[[ ! -e $OCTOGRAM_STATE_DIR ]]
+
+# Supply synthetic credentials only during setup. Later CLI processes must
+# reuse the private configuration and reject unusable sessions without prompts.
+TELEGRAM_API_ID=12345 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
+    OCTOGRAM_DB_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "$binary" setup
+[[ $(stat -c %a "$OCTOGRAM_STATE_DIR/credentials.json") == 600 ]]
+[[ $(<"$OCTOGRAM_STATE_DIR/account") == 7 ]]
+for mode in login rejected bot; do
+    if OCTOGRAM_FIXTURE=$mode timeout 10 "$binary" chats >"$work/out" 2>"$work/err"; then
+        echo "unexpected success in $mode mode" >&2
+        exit 1
+    fi
+    case $mode in
+        login) grep -q 'login required' "$work/err" ;;
+        rejected) grep -q '401' "$work/err" ;;
+        bot) grep -q 'regular Telegram user' "$work/err" ;;
+    esac
+    if grep -q 'private-error-details' "$work/err"; then exit 1; fi
+done
+"$binary" chats | jq -e 'map([.id,.type,.archived]) ==
+    [["-42","group",false],["314","private",true]]' >/dev/null
+
+# Ask the kernel for an unused loopback port, including on parallel CI runs.
+"$binary" serve --listen 127.0.0.1:0 >"$work/server" 2>&1 &
+pid=$!
+for ((i=0; i<200; i++)); do
+    listen=$(sed -n 's/^OctoGram listening on \(127\.0\.0\.1:[0-9]*\)$/\1/p' "$work/server")
+    [[ -n $listen ]] && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.05
+done
+if [[ -z $listen ]]; then cat "$work/server" >&2; exit 1; fi
+
+request() {
+    local expected=$1 path=$2 status
+    shift 2
+    status=$(curl --disable --noproxy '*' --silent --show-error --max-time 5 \
+        --header @- --output "$work/body" --write-out '%{http_code}' "http://$listen$path" "$@" \
+        <<<"${token:+Authorization: Bearer $token}")
+    if [[ $status != "$expected" ]]; then
+        echo "$path expected $expected, got $status" >&2
+        exit 1
+    fi
+}
+token=
+request 200 /healthz
+request 401 /v1/chats/-42/messages
+token=$("$binary" token create --name feed --chat -42 --scope messages:read --expires 1h)
+request 200 '/v1/chats/-42/messages?limit=1'
+jq -e '.data[0] | .chat_id == "-42" and .text == "hello" and .sender.name == "Reader"' "$work/body" >/dev/null
+if grep -q 'private-number' "$work/body"; then exit 1; fi
+request 403 /v1/chats/314/messages
+request 403 /v1/chats/-42/messages --json '{"text":"denied"}'
+id=$("$binary" token list | jq -er '.[] | select(.name == "feed") | .id')
+"$binary" token revoke "$id"
+request 401 /v1/chats/-42/messages
+kill -TERM "$pid"
+wait "$pid"
+pid=

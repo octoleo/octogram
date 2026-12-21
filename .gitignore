@@ -5,3 +5,6 @@
 /.codex/
 *.sqlite3*
 *.session*
+/dist/
+**/credentials.json
+**/access.sqlite3*
