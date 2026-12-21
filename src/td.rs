@@ -1,0 +1,542 @@
+//! One TDLib client per process. Only the receiver thread calls td_receive.
+//! No Telegram credentials or raw protocol errors are written to the log.
+use anyhow::{bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use libloading::Library;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    env,
+    ffi::{c_char, c_int, CStr, CString},
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{broadcast, oneshot, watch},
+    time::timeout,
+};
+
+const DEADLINE: Duration = Duration::from_secs(60);
+const MAX_PENDING: usize = 128;
+const READY: &str = "authorizationStateReady";
+const CLOSED: &str = "authorizationStateClosed";
+
+// The modern TDLib JSON ABI has a process-wide receive queue. Keep the
+// library loaded for the process lifetime (including its native workers).
+static LIBRARY: OnceLock<Library> = OnceLock::new();
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+struct ReceiverSlot;
+
+impl ReceiverSlot {
+    fn acquire() -> Result<Self> {
+        ensure!(
+            !ACTIVE.swap(true, Ordering::AcqRel),
+            "TDLib is already running"
+        );
+        Ok(Self)
+    }
+}
+
+impl Drop for ReceiverSlot {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+struct Native {
+    id: c_int,
+    send: unsafe extern "C" fn(c_int, *const c_char),
+    receive: unsafe extern "C" fn(f64) -> *const c_char,
+}
+
+fn library_path() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("OCTOGRAM_TDLIB") {
+        let path = PathBuf::from(path);
+        ensure!(
+            path.is_absolute(),
+            "OCTOGRAM_TDLIB must be an absolute path"
+        );
+        return Ok(path);
+    }
+    let executable = env::current_exe()?;
+    let bin = executable
+        .parent()
+        .context("missing executable directory")?;
+    ensure!(bin.is_absolute(), "expected an absolute executable path");
+    // Only the installed bin/ layout should look outside the executable's
+    // own directory. An unpacked archive may live under a shared parent.
+    if bin.ends_with("bin") {
+        let installed = bin.join("../lib/octogram/libtdjson.so");
+        if installed.is_file() {
+            return Ok(installed);
+        }
+    }
+    let bundled = bin.join("lib/libtdjson.so");
+    if bundled.is_file() {
+        return Ok(bundled);
+    }
+    Ok("libtdjson.so".into())
+}
+
+impl Native {
+    fn open(_slot: &ReceiverSlot) -> Result<Self> {
+        type Create = unsafe extern "C" fn() -> c_int;
+        type Execute = unsafe extern "C" fn(*const c_char) -> *const c_char;
+
+        // SAFETY: the operator supplies a trusted libtdjson with the ABI
+        // defined in td/telegram/td_json_client.h. ReceiverSlot ensures
+        // td_execute cannot invalidate data currently used by td_receive.
+        unsafe {
+            if LIBRARY.get().is_none() {
+                let lib = Library::new(library_path()?).context("cannot load libtdjson")?;
+                let _ = LIBRARY.set(lib);
+            }
+            let lib = LIBRARY.get().context("TDLib unavailable")?;
+            let create = lib.get::<Create>(b"td_create_client_id\0")?;
+            let execute = lib.get::<Execute>(b"td_execute\0")?;
+            let send = *lib.get(b"td_send\0")?;
+            let receive = *lib.get(b"td_receive\0")?;
+            for setting in [
+                r#"{"@type":"setLogVerbosityLevel","new_verbosity_level":0}"#,
+                r#"{"@type":"setLogStream","log_stream":{"@type":"logStreamEmpty"}}"#,
+            ] {
+                let quiet = CString::new(setting)?;
+                let reply = execute(quiet.as_ptr());
+                ensure!(
+                    !reply.is_null()
+                        && serde_json::from_slice::<Value>(CStr::from_ptr(reply).to_bytes())?
+                            ["@type"]
+                            == "ok",
+                    "could not disable TDLib logging"
+                );
+            }
+            Ok(Self {
+                id: create(),
+                send,
+                receive,
+            })
+        }
+    }
+
+    fn send(&self, request: &Value) -> Result<()> {
+        let data = CString::new(serde_json::to_vec(request)?)?;
+        // SAFETY: td_send accepts calls from any thread, copying the
+        // NUL-terminated request before returning.
+        unsafe { (self.send)(self.id, data.as_ptr()) };
+        Ok(())
+    }
+
+    fn run(&self, dispatch: &Dispatch, slot: ReceiverSlot) {
+        loop {
+            // SAFETY: this thread owns the only receive slot and parses
+            // each borrowed result before making another TDLib call.
+            let result = unsafe { (self.receive)(1.0) };
+            if result.is_null() {
+                continue;
+            }
+            let bytes = unsafe { CStr::from_ptr(result) }.to_bytes();
+            if let Ok(event) = serde_json::from_slice::<Value>(bytes) {
+                if event["@client_id"].as_i64() == Some(i64::from(self.id)) && dispatch.route(event)
+                {
+                    break;
+                }
+            }
+        }
+        drop(slot);
+        dispatch.auth.send_replace(CLOSED.to_owned());
+    }
+}
+
+struct Dispatch {
+    auth: watch::Sender<String>,
+    updates: broadcast::Sender<Value>,
+    closing: AtomicBool,
+    next: AtomicU64,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+}
+
+impl Dispatch {
+    fn new() -> Self {
+        Self {
+            auth: watch::channel(String::new()).0,
+            updates: broadcast::channel(256).0,
+            closing: AtomicBool::new(false),
+            next: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register(&self) -> Result<(Ticket<'_>, oneshot::Receiver<Value>)> {
+        let mut pending = self.pending.lock().unwrap();
+        ensure!(!self.closing.load(Ordering::Acquire), "TDLib is closing");
+        ensure!(
+            pending.len() < MAX_PENDING,
+            "too many pending Telegram requests"
+        );
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = oneshot::channel();
+        pending.insert(id, sender);
+        Ok((Ticket { dispatch: self, id }, receiver))
+    }
+
+    /// Return true on the final update, after all earlier responses.
+    fn route(&self, mut event: Value) -> bool {
+        if let Some(extra) = event.get("@extra") {
+            if let Some(id) = extra.as_u64() {
+                if let Some(sender) = self.pending.lock().unwrap().remove(&id) {
+                    if let Some(fields) = event.as_object_mut() {
+                        fields.remove("@extra");
+                        fields.remove("@client_id");
+                    }
+                    let _ = sender.send(event);
+                }
+            }
+            // Includes late replies. They must never become updates.
+            return false;
+        }
+
+        let kind = event["@type"].as_str().unwrap_or_default();
+        if !kind.starts_with("update") {
+            return false;
+        }
+        let mut closed = false;
+        if kind == "updateAuthorizationState" {
+            let state = event["authorization_state"]["@type"]
+                .as_str()
+                .unwrap_or_default();
+            closed = state == CLOSED;
+            if matches!(
+                state,
+                "authorizationStateLoggingOut" | "authorizationStateClosing" | CLOSED
+            ) {
+                self.closing.store(true, Ordering::Release);
+                self.pending.lock().unwrap().clear();
+            }
+            // Publish Closed only after releasing the global receive slot.
+            if !closed {
+                self.auth.send_replace(state.to_owned());
+            }
+        }
+        let _ = self.updates.send(event);
+        closed
+    }
+}
+
+// Remove the waiter on timeout, transport failure or HTTP cancellation.
+// Responses are matched by monotonically increasing ID, never by FIFO.
+struct Ticket<'a> {
+    dispatch: &'a Dispatch,
+    id: u64,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        self.dispatch.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
+pub struct Td {
+    native: Arc<Native>,
+    dispatch: Arc<Dispatch>,
+}
+
+/// Exercise the native ABI and clean shutdown without initializing a
+/// database, connecting a Telegram account or requiring credentials.
+pub async fn doctor() -> Result<String> {
+    let td = Td::open()?;
+    let reply = td.call(json!({"@type":"getOption","name":"version"})).await;
+    td.close().await;
+    ensure!(
+        td.dispatch.auth.borrow().as_str() == CLOSED,
+        "TDLib did not shut down cleanly"
+    );
+    let reply = reply?;
+    ensure!(
+        reply["@type"] == "optionValueString",
+        "TDLib version request failed"
+    );
+    let version = reply["value"].as_str().context("missing TDLib version")?;
+    ensure!(!version.is_empty(), "empty TDLib version");
+    Ok(version.to_owned())
+}
+
+impl Td {
+    fn open() -> Result<Self> {
+        let slot = ReceiverSlot::acquire()?;
+        let native = Arc::new(Native::open(&slot)?);
+        let dispatch = Arc::new(Dispatch::new());
+        let td = Self {
+            native: native.clone(),
+            dispatch: dispatch.clone(),
+        };
+        std::thread::Builder::new()
+            .name("tdlib-receive".into())
+            .spawn(move || native.run(&dispatch, slot))?;
+        Ok(td)
+    }
+
+    pub async fn connect(dir: &Path, interactive: bool) -> Result<Self> {
+        let parameters = parameters(dir)?;
+        let td = Self::open()?;
+        let states = td.dispatch.auth.subscribe();
+        if let Err(error) = td.login(states, parameters, interactive).await {
+            td.close().await;
+            return Err(error);
+        }
+        Ok(td)
+    }
+
+    async fn login(
+        &self,
+        mut states: watch::Receiver<String>,
+        parameters: Value,
+        interactive: bool,
+    ) -> Result<()> {
+        // TDLib only starts emitting updates after its first request.
+        self.native
+            .send(&json!({"@type":"getOption","name":"version"}))?;
+        let mut parameters = Some(parameters);
+        loop {
+            timeout(DEADLINE, states.changed())
+                .await
+                .context("Telegram authorization timed out")??;
+            let state = states.borrow_and_update().clone();
+            let request = match state.as_str() {
+                READY => return Ok(()),
+                "authorizationStateWaitTdlibParameters" => parameters
+                    .take()
+                    .context("TDLib initialization restarted")?,
+                CLOSED | "authorizationStateClosing" | "authorizationStateLoggingOut" => {
+                    bail!("Telegram session closed")
+                }
+                _ if !interactive => {
+                    bail!("Telegram login required. Run the interactive login command first")
+                }
+                _ => prompt(&state).await?,
+            };
+            let reply = self.call(request).await?;
+            if reply["@type"] != "ok" {
+                // Native errors may contain phone numbers or key material.
+                let code = reply["code"].as_i64().unwrap_or_default();
+                if state == "authorizationStateWaitTdlibParameters" {
+                    bail!("TDLib initialization failed (code {code}). Check database key, directory lock and API credentials");
+                }
+                bail!("Telegram login failed (code {code}). Check the supplied credentials and try again");
+            }
+        }
+    }
+
+    async fn call(&self, mut request: Value) -> Result<Value> {
+        let (ticket, response) = self.dispatch.register()?;
+        let deadline = if request["@type"] == "downloadFile" {
+            Duration::from_secs(300)
+        } else {
+            DEADLINE
+        };
+        let fields = request.as_object_mut().context("invalid TDLib request")?;
+        fields.insert("@extra".to_owned(), Value::from(ticket.id));
+        self.native.send(&request)?;
+        timeout(deadline, response)
+            .await
+            .context("Telegram request timed out")?
+            .context("Telegram session closed")
+    }
+
+    pub fn is_ready(&self) -> bool {
+        !self.dispatch.closing.load(Ordering::Acquire)
+            && self.dispatch.auth.borrow().as_str() == READY
+    }
+
+    fn begin_close(&self) {
+        if !self.dispatch.closing.swap(true, Ordering::AcqRel) {
+            // close flushes the encrypted database. logOut would destroy it.
+            let _ = self.native.send(&json!({"@type":"close"}));
+        }
+    }
+
+    pub async fn close(&self) {
+        let mut states = self.dispatch.auth.subscribe();
+        self.begin_close();
+        if timeout(Duration::from_secs(30), states.wait_for(|s| s == CLOSED))
+            .await
+            .is_err()
+        {
+            eprintln!("Timed out waiting for TDLib to close the session database");
+        }
+    }
+}
+
+impl Drop for Td {
+    fn drop(&mut self) {
+        self.begin_close();
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::Telegram for Td {
+    async fn request(&self, request: Value) -> Result<Value> {
+        ensure!(self.is_ready(), "Telegram login required");
+        self.call(request).await
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.dispatch.updates.subscribe()
+    }
+
+    fn is_ready(&self) -> bool {
+        Td::is_ready(self)
+    }
+}
+
+fn parameters(dir: &Path) -> Result<Value> {
+    let api_id: i32 = env::var("TELEGRAM_API_ID")
+        .ok()
+        .context("TELEGRAM_API_ID is required")?
+        .parse()
+        .context("invalid TELEGRAM_API_ID")?;
+    ensure!(api_id > 0, "invalid TELEGRAM_API_ID");
+    let hash = env::var("TELEGRAM_API_HASH")
+        .ok()
+        .context("TELEGRAM_API_HASH is required")?;
+    ensure!(!hash.trim().is_empty(), "TELEGRAM_API_HASH is required");
+    let key = env::var("OCTOGRAM_DB_KEY")
+        .ok()
+        .context("OCTOGRAM_DB_KEY is required")?;
+    ensure!(
+        matches!(STANDARD.decode(&key), Ok(raw) if raw.len() == 32),
+        "OCTOGRAM_DB_KEY must be 32 bytes encoded as standard base64"
+    );
+
+    for path in [dir.to_owned(), dir.join("db"), dir.join("files")] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)?;
+        let metadata = fs::symlink_metadata(&path)?;
+        ensure!(
+            metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+            "TDLib state requires private directories (0700), without symlinks"
+        );
+    }
+    let root = dir.canonicalize()?;
+    ensure!(root.to_str().is_some(), "TDLib requires a UTF-8 state path");
+    Ok(json!({
+        "@type": "setTdlibParameters",
+        "use_test_dc": false,
+        "database_directory": root.join("db"),
+        "files_directory": root.join("files"),
+        "database_encryption_key": key,
+        "use_file_database": true,
+        "use_chat_info_database": true,
+        "use_message_database": true,
+        "use_secret_chats": false,
+        "api_id": api_id,
+        "api_hash": hash,
+        "system_language_code": "en",
+        "device_model": "OctoGram",
+        "system_version": env::consts::OS,
+        "application_version": env!("CARGO_PKG_VERSION")
+    }))
+}
+
+async fn prompt(state: &str) -> Result<Value> {
+    let label = match state {
+        "authorizationStateWaitPhoneNumber" => "Phone number including country code (hidden): ",
+        "authorizationStateWaitCode" => "Telegram login code (hidden): ",
+        "authorizationStateWaitPassword" => "Telegram two-step verification password (hidden): ",
+        "authorizationStateWaitEmailAddress" => "Telegram email address (hidden): ",
+        "authorizationStateWaitEmailCode" => "Email verification code (hidden): ",
+        "authorizationStateWaitRegistration" => bail!("An existing Telegram account is required"),
+        "authorizationStateWaitPremiumPurchase" => {
+            bail!("Telegram requires an in-app purchase for this login")
+        }
+        _ => bail!("This Telegram authorization method is unsupported"),
+    };
+    let input = tokio::task::spawn_blocking(move || rpassword::prompt_password(label)).await??;
+    ensure!(!input.is_empty(), "login cancelled");
+    Ok(match state {
+        "authorizationStateWaitPhoneNumber" => {
+            json!({"@type":"setAuthenticationPhoneNumber","phone_number":input,"settings":null})
+        }
+        "authorizationStateWaitCode" => json!({"@type":"checkAuthenticationCode","code":input}),
+        "authorizationStateWaitPassword" => {
+            json!({"@type":"checkAuthenticationPassword","password":input})
+        }
+        "authorizationStateWaitEmailAddress" => {
+            json!({"@type":"setAuthenticationEmailAddress","email_address":input})
+        }
+        "authorizationStateWaitEmailCode" => {
+            json!({"@type":"checkAuthenticationEmailCode","code":{"@type":"emailAddressAuthenticationCode","code":input}})
+        }
+        _ => unreachable!(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // No credentials or Telegram network access required.
+    #[tokio::test]
+    #[ignore = "requires a native libtdjson"]
+    async fn native_tdlib() -> Result<()> {
+        let version = doctor().await?;
+        assert_eq!(version, doctor().await?);
+        if let Ok(expected) = env::var("OCTOGRAM_EXPECT_TDLIB_VERSION") {
+            assert_eq!(version, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replies_are_correlated_and_never_broadcast() {
+        let d = Dispatch::new();
+        let mut updates = d.updates.subscribe();
+        let (first, a) = d.register().unwrap();
+        let (second, b) = d.register().unwrap();
+        let (expired, _) = d.register().unwrap();
+        let old_id = expired.id;
+        drop(expired);
+        assert_eq!(d.pending.lock().unwrap().len(), 2);
+        d.route(json!({"@type":"error","code":429,"message":"retry","@extra":second.id}));
+        d.route(json!({"@type":"updateNewMessage","message":{"id":7}}));
+        d.route(json!({"@type":"ok","@extra":old_id}));
+        d.route(json!({"@type":"ok","@extra":first.id}));
+        assert_eq!(a.await.unwrap(), json!({"@type":"ok"}));
+        assert_eq!(
+            b.await.unwrap(),
+            json!({"@type":"error","code":429,"message":"retry"})
+        );
+        assert_eq!(updates.try_recv().unwrap()["message"]["id"], 7);
+        assert!(updates.try_recv().is_err());
+        assert!(d.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bounded_pending_and_logout_cancel_waiters() {
+        let d = Dispatch::new();
+        let mut pending: Vec<_> = (0..MAX_PENDING).map(|_| d.register().unwrap()).collect();
+        assert!(d.register().is_err());
+        pending.pop();
+        assert!(d.register().is_ok());
+        d.route(json!({"@type":"updateAuthorizationState","authorization_state":{"@type":READY}}));
+        assert_eq!(d.auth.borrow().as_str(), READY);
+        d.route(json!({"@type":"updateAuthorizationState","authorization_state":{"@type":"authorizationStateLoggingOut"}}));
+        assert_ne!(d.auth.borrow().as_str(), READY);
+        assert!(d.register().is_err());
+        assert!(d.pending.lock().unwrap().is_empty());
+        assert!(matches!(
+            pending[0].1.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(d.route(
+            json!({"@type":"updateAuthorizationState","authorization_state":{"@type":CLOSED}})
+        ));
+    }
+}

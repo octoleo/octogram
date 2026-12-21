@@ -1,0 +1,94 @@
+// Small offline stand-in for the TDLib JSON ABI. Only scripted calls are
+// accepted. Unexpected calls (including unauthorized writes) fail the test.
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static char queue[8][1024], result[1024];
+static unsigned head, tail;
+
+static void emit(long id, const char *fields) {
+    assert(tail - head < 8);
+    char extra[64] = "";
+    if (id) snprintf(extra, sizeof extra, ",\"@extra\":%ld", id);
+    int n = snprintf(queue[tail++ % 8], sizeof result,
+                     "{\"@client_id\":1,%s%s}", fields, extra);
+    assert(n > 0 && (size_t)n < sizeof result);
+}
+
+#define STATE(name) emit(0, "\"@type\":\"updateAuthorizationState\"," \
+                            "\"authorization_state\":{\"@type\":\"authorizationState" name "\"}")
+#define CALL(name) strstr(request, "\"@type\":\"" name "\"")
+
+int td_create_client_id(void) { return 1; }
+
+const char *td_execute(const char *request) {
+    assert(CALL("setLogVerbosityLevel") || CALL("setLogStream"));
+    return "{\"@type\":\"ok\"}";
+}
+
+void td_send(int client, const char *request) {
+    assert(client == 1);
+    const char *mode = getenv("OCTOGRAM_FIXTURE");
+    const char *extra = strstr(request, "\"@extra\":");
+    long id = extra ? strtol(extra + 9, NULL, 10) : 0;
+    pthread_mutex_lock(&lock);
+    if (CALL("getOption")) {
+        STATE("WaitTdlibParameters");
+        emit(id, "\"@type\":\"optionValueString\",\"value\":\"fixture\"");
+    } else if (CALL("close")) {
+        STATE("Closing");
+        STATE("Closed");
+    } else if (CALL("setTdlibParameters")) {
+        assert(strstr(request, "\"api_id\":12345,") && strstr(request, "\"database_encryption_key\":\""));
+        assert(strstr(request, "\"use_secret_chats\":false"));
+        if (!strcmp(mode, "rejected")) {
+            emit(id, "\"@type\":\"error\",\"code\":401,\"message\":\"private-error-details\"");
+        } else {
+            // An update can precede the reply to the request which caused it.
+            if (!strcmp(mode, "login")) STATE("WaitPhoneNumber");
+            else STATE("Ready");
+            emit(id, "\"@type\":\"ok\"");
+        }
+    } else if (CALL("getMe")) {
+        if (!strcmp(mode, "bot"))
+            emit(id, "\"@type\":\"user\",\"id\":7,\"type\":{\"@type\":\"userTypeBot\"}");
+        else
+            emit(id, "\"@type\":\"user\",\"id\":7,\"type\":{\"@type\":\"userTypeRegular\"}");
+    } else if (CALL("getChats")) {
+        emit(id, CALL("chatListArchive") ? "\"@type\":\"chats\",\"chat_ids\":[314]"
+                                        : "\"@type\":\"chats\",\"chat_ids\":[-42]");
+    } else if (CALL("getChat")) {
+        emit(id, strstr(request, "\"chat_id\":314")
+            ? "\"@type\":\"chat\",\"id\":314,\"title\":\"DM\",\"type\":{\"@type\":\"chatTypePrivate\"}"
+            : "\"@type\":\"chat\",\"id\":-42,\"title\":\"Feed\",\"type\":{\"@type\":\"chatTypeBasicGroup\"}");
+    } else if (CALL("getChatHistory")) {
+        assert(strstr(request, "\"chat_id\":-42,"));
+        emit(id, "\"@type\":\"messages\",\"messages\":[{\"@type\":\"message\",\"id\":17,"
+                 "\"chat_id\":-42,\"can_be_saved\":true,"
+                 "\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":7},"
+                 "\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"hello\"}}}]");
+    } else if (CALL("getUser")) {
+        emit(id, "\"@type\":\"user\",\"id\":7,\"first_name\":\"Reader\",\"phone_number\":\"private-number\"");
+    } else {
+        abort();
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+const char *td_receive(double timeout) {
+    (void)timeout;
+    pthread_mutex_lock(&lock);
+    if (head != tail) {
+        memcpy(result, queue[head++ % 8], sizeof result);
+        pthread_mutex_unlock(&lock);
+        return result;
+    }
+    pthread_mutex_unlock(&lock);
+    usleep(1000);
+    return NULL;
+}

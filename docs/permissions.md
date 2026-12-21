@@ -14,6 +14,7 @@ phone number, API hash or login codes.
 | Edit text | `messages:edit` |
 | Delete for everyone | `messages:delete` |
 | Receive message change events | `events:read` and `messages:read` |
+| Report a displayed or clicked sponsored message | `sponsors:report` |
 | Rename a group or channel or change its description | `chats:manage` |
 | Remove a ban | `members:manage` |
 | Ban a user | `members:manage` and `messages:delete` |

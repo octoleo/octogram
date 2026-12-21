@@ -1,0 +1,139 @@
+//! Interactive setup is optional. An operator may inject credentials from
+//! a separate secrets manager and avoid persisting them in the state folder.
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rand::{rngs::OsRng, RngCore};
+use std::{
+    env, fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+pub fn private_dir(dir: Option<PathBuf>) -> Result<PathBuf> {
+    let path = dir
+        .or_else(|| {
+            env::var_os("XDG_STATE_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+                .map(|d| d.join("octogram"))
+        })
+        .context("Use --state-dir to select a private directory")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)?;
+    let metadata = fs::symlink_metadata(&path)?;
+    let probe = tempfile::tempfile_in(&path)?;
+    ensure!(
+        metadata.is_dir()
+            && metadata.uid() == probe.metadata()?.uid()
+            && metadata.permissions().mode() & 0o077 == 0,
+        "Use a private, owned directory with permissions 0700 and no symlink"
+    );
+    Ok(path.canonicalize()?)
+}
+
+fn read_private(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+                "Expected a private file with mode 0600 at {}",
+                path.display()
+            );
+            Ok(Some(fs::read_to_string(path)?))
+        }
+    }
+}
+
+fn save_new(root: &Path, name: &str, data: &[u8]) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(root.join(name))?;
+    Ok(())
+}
+
+/// Run exclusively on the initial thread before starting the async runtime.
+pub fn credentials(root: &Path, setup: bool) -> Result<()> {
+    let path = root.join("credentials.json");
+    let values = if let Some(saved) = read_private(&path)? {
+        serde_json::from_str::<serde_json::Value>(&saved).context("Invalid credentials.json")?
+    } else if setup {
+        ensure!(!root.join("db").exists(),"Existing database detected. Restore credentials.json or supply all three environment variables and use octogram login.");
+        eprintln!("Use your own Telegram API ID and hash from https://my.telegram.org/apps. OctoGram uses Telegram's client API. Input is hidden.");
+        let id = env::var("TELEGRAM_API_ID").or_else(|_| rpassword::prompt_password("API ID: "))?;
+        ensure!(
+            id.parse::<i32>().is_ok_and(|i| i > 0),
+            "Invalid numeric API ID"
+        );
+        let hash =
+            env::var("TELEGRAM_API_HASH").or_else(|_| rpassword::prompt_password("API hash: "))?;
+        ensure!(
+            hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Expected a 32-character Telegram API hash"
+        );
+        let key = env::var("OCTOGRAM_DB_KEY").unwrap_or_else(|_| {
+            let mut bytes = [0u8; 32];
+            OsRng.fill_bytes(&mut bytes);
+            STANDARD.encode(bytes)
+        });
+        ensure!(
+            STANDARD.decode(&key).is_ok_and(|k| k.len() == 32),
+            "Invalid base64 database key"
+        );
+        let values = serde_json::json!({"TELEGRAM_API_ID":id,"TELEGRAM_API_HASH":hash,"OCTOGRAM_DB_KEY":key});
+        save_new(root, "credentials.json", &serde_json::to_vec(&values)?)?;
+        eprintln!(
+            "Saved private settings and database key in {}. Keep this directory private.",
+            path.display()
+        );
+        values
+    } else {
+        serde_json::Value::Null
+    };
+    for name in ["TELEGRAM_API_ID", "TELEGRAM_API_HASH", "OCTOGRAM_DB_KEY"] {
+        if env::var_os(name).is_none() {
+            let value = values[name].as_str().context(
+                "Run octogram setup first or supply all Telegram settings in the environment",
+            )?;
+            ensure!(!value.contains('\0'), "Invalid credential");
+            env::set_var(name, value);
+        }
+    }
+    Ok(())
+}
+
+/// Keeping old grants while switching accounts could expose a different
+/// conversation under the same numeric Telegram chat ID.
+pub fn pin_account(root: &Path, id: i64) -> Result<()> {
+    ensure!(id > 0, "Invalid account");
+    if let Some(existing) = read_private(&root.join("account"))? {
+        ensure!(
+            existing == id.to_string(),
+            "This state directory is bound to another Telegram user. Select a new --state-dir."
+        );
+    } else {
+        save_new(root, "account", id.to_string().as_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_account_switch_and_public_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = private_dir(Some(tmp.path().join("state"))).unwrap();
+        pin_account(&root, 42).unwrap();
+        pin_account(&root, 42).unwrap();
+        assert!(pin_account(&root, 43).is_err());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir(Some(root)).is_err());
+    }
+}

@@ -1,0 +1,20 @@
+[Unit]
+Description=OctoGram Telegram client API
+Documentation=https://github.com/octoleo/octogram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/octogram serve
+EnvironmentFile=-%h/.config/octogram/environment
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=50
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

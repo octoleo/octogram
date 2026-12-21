@@ -1,0 +1,452 @@
+//! Local bearer tokens and OIDC principals share the same explicit chat policy.
+//! The service reads SQLite on each authorization so a separate CLI can revoke access.
+
+use std::{
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{anyhow, ensure, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use clap::{Args, Subcommand};
+use rand::{rngs::OsRng, RngCore};
+use rusqlite::{params, Connection, Row};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+const SCOPES: &[&str] = &[
+    "chats:read",
+    "chats:manage",
+    "messages:read",
+    "messages:send",
+    "messages:edit",
+    "messages:delete",
+    "media:read",
+    "media:send",
+    "events:read",
+    "members:manage",
+    "sponsors:report",
+];
+
+/// Cloud dialogs only. The gap around -2 trillion is reserved for secret chats.
+/// See https://core.telegram.org/api/bots/ids for TDLib's signed ID ranges.
+pub fn valid_chat(id: i64) -> bool {
+    matches!(
+        id,
+        -4_000_000_000_000..=-2_002_147_483_649
+            | -1_997_852_516_352..=-1_000_000_000_001
+            | -999_999_999_999..=-1
+            | 1..=1_099_511_627_775
+    )
+}
+
+#[derive(Subcommand)]
+pub enum TokenCommand {
+    /// Print a new bearer token once. Store it securely.
+    Create(Policy),
+    /// List grants as JSON, including expired and revoked grants.
+    List,
+    /// Revoke a grant by its numeric ID from "token list".
+    Revoke { id: i64 },
+    /// Set or replace the complete policy for an exact OIDC issuer and subject.
+    GrantOidc {
+        #[arg(long)]
+        issuer: String,
+        #[arg(long)]
+        sub: String,
+        #[command(flatten)]
+        policy: Policy,
+    },
+    /// Revoke one OIDC identity without affecting other issuers.
+    RevokeOidc {
+        #[arg(long)]
+        issuer: String,
+        #[arg(long)]
+        sub: String,
+    },
+}
+
+#[derive(Args)]
+pub struct Policy {
+    /// A descriptive label for the grant.
+    #[arg(long)]
+    name: String,
+    /// Signed Telegram chat ID. Repeat for additional chats.
+    #[arg(long = "chat", required = true, allow_negative_numbers = true)]
+    chats: Vec<i64>,
+    /// Comma-separated permissions, e.g. messages:read,media:read.
+    #[arg(long = "scope", required = true, value_delimiter = ',')]
+    scopes: Vec<String>,
+    /// Lifetime, e.g. 1h or 365d.
+    #[arg(long, value_name = "DURATION")]
+    expires: humantime::Duration,
+}
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+impl Policy {
+    fn deadline(&self) -> Result<u64> {
+        now()?
+            .checked_add(self.expires.as_secs())
+            .context("expiry overflow")
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Grant {
+    pub chats: Vec<i64>,
+    pub scopes: Vec<String>,
+    pub expires: u64,
+}
+
+impl Grant {
+    fn read(row: &Row<'_>) -> Result<Self> {
+        Ok(Self {
+            chats: serde_json::from_str(&row.get::<_, String>("chats")?)?,
+            scopes: serde_json::from_str(&row.get::<_, String>("scopes")?)?,
+            expires: row.get("expires")?,
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.chats.is_empty(), "at least one chat is required");
+        for &id in &self.chats {
+            ensure!(id != 0, "chat ID cannot be zero");
+            ensure!(
+                valid_chat(id),
+                "chat ID {id} is outside the supported cloud chat ranges"
+            );
+        }
+        ensure!(!self.scopes.is_empty(), "at least one scope is required");
+        for scope in &self.scopes {
+            ensure!(SCOPES.contains(&scope.as_str()), "unknown scope {scope:?}");
+        }
+        ensure!(self.expires > now()?, "expiry must be in the future");
+        ensure!(self.expires <= i64::MAX as u64, "expiry out of range");
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct ListedGrant {
+    id: i64,
+    name: String,
+    issuer: Option<String>,
+    sub: Option<String>,
+    #[serde(flatten)]
+    policy: Grant,
+    revoked_at: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct Store(Arc<Mutex<Connection>>);
+
+impl Store {
+    pub fn open(dir: &Path) -> Result<Self> {
+        let path = dir.join("access.sqlite3");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            if let Err(err) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(err.into());
+                }
+                let meta = path.symlink_metadata()?;
+                ensure!(
+                    meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+                    "access.sqlite3 must be a private regular file (mode 0600)"
+                );
+            }
+        }
+        let db = Connection::open(path)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS grants (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                digest BLOB UNIQUE,
+                issuer TEXT,
+                sub TEXT,
+                chats TEXT NOT NULL,
+                scopes TEXT NOT NULL,
+                expires INTEGER NOT NULL,
+                revoked_at INTEGER,
+                UNIQUE (issuer, sub),
+                CHECK ((digest IS NOT NULL AND issuer IS NULL AND sub IS NULL)
+                    OR (digest IS NULL AND issuer IS NOT NULL AND sub IS NOT NULL))
+            );",
+        )?;
+        Ok(Self(Arc::new(Mutex::new(db))))
+    }
+
+    fn db(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.0
+            .lock()
+            .map_err(|_| anyhow!("access database lock poisoned"))
+    }
+
+    pub fn run(&self, cmd: TokenCommand) -> Result<()> {
+        match cmd {
+            TokenCommand::Create(policy) => {
+                let expires = policy.deadline()?;
+                let token = self.issue(&policy.name, policy.chats, policy.scopes, expires)?;
+                println!("{token}");
+            }
+            TokenCommand::List => println!("{}", serde_json::to_string_pretty(&self.list()?)?),
+            TokenCommand::Revoke { id } => self.revoke(Some(id), None)?,
+            TokenCommand::GrantOidc {
+                issuer,
+                sub,
+                policy,
+            } => {
+                for field in [&issuer, &sub] {
+                    ensure!(
+                        !field.trim().is_empty() && !field.contains('*'),
+                        "OIDC issuer and subject must be explicit"
+                    );
+                }
+                let grant = Grant {
+                    expires: policy.deadline()?,
+                    chats: policy.chats,
+                    scopes: policy.scopes,
+                };
+                self.save(&policy.name, &grant, None, Some((&issuer, &sub)))?;
+            }
+            TokenCommand::RevokeOidc { issuer, sub } => self.revoke(None, Some((&issuer, &sub)))?,
+        }
+        Ok(())
+    }
+
+    pub fn issue(
+        &self,
+        name: &str,
+        chats: Vec<i64>,
+        scopes: Vec<String>,
+        expires: u64,
+    ) -> Result<String> {
+        let grant = Grant {
+            chats,
+            scopes,
+            expires,
+        };
+        let mut bytes = [0_u8; 32];
+        OsRng.try_fill_bytes(&mut bytes)?;
+        let token = format!("og_{}", URL_SAFE_NO_PAD.encode(bytes));
+        let digest = Sha256::digest(token.as_bytes());
+        self.save(name, &grant, Some(&digest[..]), None)?;
+        Ok(token)
+    }
+
+    fn save(
+        &self,
+        name: &str,
+        grant: &Grant,
+        digest: Option<&[u8]>,
+        subject: Option<(&str, &str)>,
+    ) -> Result<()> {
+        ensure!(!name.trim().is_empty(), "grant name cannot be empty");
+        grant.validate()?;
+        let (issuer, sub) = subject.unzip();
+        // Local tokens have NULL issuer and sub. SQLite keeps each one distinct.
+        self.db()?.execute(
+            "INSERT INTO grants (name, digest, issuer, sub, chats, scopes, expires)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (issuer, sub) DO UPDATE SET
+                name=excluded.name, chats=excluded.chats, scopes=excluded.scopes,
+                expires=excluded.expires, revoked_at=NULL",
+            params![
+                name,
+                digest,
+                issuer,
+                sub,
+                serde_json::to_string(&grant.chats)?,
+                serde_json::to_string(&grant.scopes)?,
+                grant.expires,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn lookup(&self, token: &str) -> Result<Option<Grant>> {
+        if token.len() != 46 || !token.starts_with("og_") {
+            return Ok(None);
+        }
+        let digest = Sha256::digest(token.as_bytes());
+        self.resolve(Some(&digest[..]), None)
+    }
+
+    /// The caller must verify the access token before submitting its iss/sub claims.
+    pub fn oidc(&self, issuer: &str, sub: &str) -> Result<Option<Grant>> {
+        self.resolve(None, Some((issuer, sub)))
+    }
+
+    fn resolve(
+        &self,
+        digest: Option<&[u8]>,
+        subject: Option<(&str, &str)>,
+    ) -> Result<Option<Grant>> {
+        let (issuer, sub) = subject.unzip();
+        let db = self.db()?;
+        let mut stmt = db.prepare_cached(
+            "SELECT chats, scopes, expires FROM grants
+             WHERE (digest=?1 OR (issuer=?2 AND sub=?3))
+             AND revoked_at IS NULL AND expires>unixepoch()",
+        )?;
+        let mut rows = stmt.query(params![digest, issuer, sub])?;
+        rows.next()?.map(Grant::read).transpose()
+    }
+
+    fn revoke(&self, id: Option<i64>, subject: Option<(&str, &str)>) -> Result<()> {
+        let (issuer, sub) = subject.unzip();
+        let changed = self.db()?.execute(
+            "UPDATE grants SET revoked_at=unixepoch()
+             WHERE (id=?1 OR (issuer=?2 AND sub=?3)) AND revoked_at IS NULL",
+            params![id, issuer, sub],
+        )?;
+        ensure!(changed == 1, "grant not found or already revoked");
+        Ok(())
+    }
+
+    fn list(&self) -> Result<Vec<ListedGrant>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare(
+            "SELECT id, name, issuer, sub, chats, scopes, expires, revoked_at
+             FROM grants ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut grants = Vec::new();
+        while let Some(row) = rows.next()? {
+            grants.push(ListedGrant {
+                id: row.get("id")?,
+                name: row.get("name")?,
+                issuer: row.get("issuer")?,
+                sub: row.get("sub")?,
+                policy: Grant::read(row)?,
+                revoked_at: row.get("revoked_at")?,
+            });
+        }
+        Ok(grants)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use tempfile::tempdir;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: TokenCommand,
+    }
+
+    #[test]
+    fn bearer_is_stored_as_a_digest_and_revocation_crosses_connections() -> Result<()> {
+        let dir = tempdir()?;
+        let cli = Store::open(dir.path())?;
+        let server = Store::open(dir.path())?;
+        let expires = now()? + 3600;
+        let token = cli.issue(
+            "sermons",
+            vec![-100123],
+            vec!["messages:read".into()],
+            expires,
+        )?;
+        assert!(token.starts_with("og_"));
+        let grant = server.lookup(&token)?.unwrap();
+        assert_eq!(grant.chats, [-100123]);
+        assert_eq!(grant.scopes, ["messages:read"]);
+        assert_eq!(grant.expires, expires);
+        assert!(server.lookup(&format!("og_{}", "x".repeat(43)))?.is_none());
+        let bytes = std::fs::read(dir.path().join("access.sqlite3"))?;
+        assert!(!bytes
+            .windows(token.len())
+            .any(|part| part == token.as_bytes()));
+        let listed = cli.list()?;
+        let json = serde_json::to_string(&listed)?;
+        assert!(!json.contains(&token) && !json.contains("digest"));
+        cli.run(TokenCommand::Revoke { id: listed[0].id })?;
+        assert!(server.lookup(&token)?.is_none());
+        assert!(cli.list()?[0].revoked_at.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn issuer_and_subject_are_both_required_and_grants_replace_permissions() -> Result<()> {
+        let dir = tempdir()?;
+        let store = Store::open(dir.path())?;
+        let issuer = "https://login.example.test";
+        let grant = |issuer: &str, scope: &str| -> Result<()> {
+            let cli = Cli::try_parse_from([
+                "token",
+                "grant-oidc",
+                "--issuer",
+                issuer,
+                "--sub",
+                "app",
+                "--name",
+                "feed",
+                "--chat",
+                "-100123",
+                "--chat",
+                "42",
+                "--scope",
+                scope,
+                "--expires",
+                "365d",
+            ])?;
+            store.run(cli.command)
+        };
+        grant(issuer, "messages:read,media:read")?;
+        assert!(store.oidc(issuer, "App")?.is_none());
+        assert!(store.oidc("https://other.example.test", "app")?.is_none());
+        let user = store.oidc(issuer, "app")?.unwrap();
+        assert_eq!(user.chats, [-100123, 42]);
+        assert_eq!(user.scopes, ["messages:read", "media:read"]);
+        grant(issuer, "messages:read")?;
+        assert_eq!(
+            store.oidc(issuer, "app")?.unwrap().scopes,
+            ["messages:read"]
+        );
+        grant("https://other.example.test", "chats:read")?;
+        store.run(TokenCommand::RevokeOidc {
+            issuer: issuer.into(),
+            sub: "app".into(),
+        })?;
+        assert!(store.oidc(issuer, "app")?.is_none());
+        assert!(store.oidc("https://other.example.test", "app")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_or_expired_grants_fail_closed() -> Result<()> {
+        let dir = tempdir()?;
+        let store = Store::open(dir.path())?;
+        let expires = now()? + 3600;
+        for chats in [vec![], vec![0], vec![i64::MAX], vec![-2_000_000_000_000]] {
+            assert!(store
+                .issue("bad", chats, vec!["messages:read".into()], expires)
+                .is_err());
+        }
+        for scopes in [vec![], vec!["*".into()], vec!["messages:write".into()]] {
+            assert!(store.issue("bad", vec![42], scopes, expires).is_err());
+        }
+        assert!(store
+            .issue("old", vec![42], vec!["chats:read".into()], 0)
+            .is_err());
+        let token = store.issue("feed", vec![42], vec!["chats:read".into()], expires)?;
+        store
+            .db()?
+            .execute("UPDATE grants SET expires=unixepoch()", [])?;
+        assert!(store.lookup(&token)?.is_none());
+        Ok(())
+    }
+}
