@@ -190,3 +190,24 @@ docker compose run --rm --pull never octogram doctor
 ```
 
 Keep the image override in `.env` to reuse the local build across shells. Continue with the same setup commands and skip the registry pull.
+
+## Optional subscriptions and bot publishing
+
+These features require an image built from the updated source. The pinned
+0.2.1 image predates them. Use [the webhook configuration format](webhooks.md)
+to prepare your private JSON array, then replace the configuration in the
+existing volume. A restart applies the saved configuration.
+
+```bash
+read -rp 'Path to the private webhook configuration: ' config
+docker compose run --rm -T --no-deps octogram webhook configure < "$config" &&
+  docker compose restart octogram
+docker compose run --rm -T --no-deps octogram webhook list
+docker compose run --rm -T --no-deps octogram webhook status
+```
+
+Compose forwards optional `OCTOGRAM_BOT_TOKEN` and `OCTOGRAM_TRUSTED_PROXY`
+from the environment. See [operations](operations.md) before enabling either.
+Changing the environment requires recreating the service with
+`docker compose up -d`. Protect access to the Docker daemon and avoid
+printing resolved Compose configuration when credentials are present.

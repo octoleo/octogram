@@ -33,11 +33,12 @@ request_octogram "$base/chats/$chat/messages?limit=25&kind=audio"
 | `GET /v1/chats/{id}/events` | Server-sent events for one chat |
 | `GET /v1/chats/{id}/sponsors` | [Channel display data and interactions](channel-display.md) |
 
+- For account-wide discovery, pass `limit` (1–100) and `offset` (default 0) to `GET /v1/chats`. Follow `next_offset` until null. Explicit chat lists retain their unpaged default.
 - IDs are decimal strings in the HTTP responses. Keep the sign. Message IDs are TDLib IDs, which can differ from numbers in public Telegram links. Always use the pair of chat ID and message ID.
 - Results run newest to oldest. Request 1–100 entries with `limit` (default 30). Reuse `next_before` as the exclusive `before` cursor, keeping all other filters unchanged. Stop when the cursor is null. A short page can have a successor.
 - Set `q` to URL-encoded search text and `kind` to `audio`, `voice`, `document`, `photo` or `video`. Omit both for normal history. A text attachment is a document.
 - Message dates are Unix seconds. Plain text is in `text`, attachment descriptions in `caption`. The `media` object contains metadata, never a raw file ID or local path. The [PHP and Node.js clients](../examples/README.md) demonstrate paging and downloading files.
-- `sender` can be a person, a channel or null. A public username permits a `profile_url`. Anonymous posts cannot be traced to the individual behind them. Sender identity in another chat is never resolved by following a forwarded message. `restricted` rows omit content and sender. Unsupported message types use `other`.
+- `sender` can be a person, a channel or null. A public username permits a `profile_url`. Anonymous posts cannot be traced to the individual behind them. Sender identity in another chat is never resolved by following a forwarded message. `restricted` rows omit content and sender. Rich messages include visible text and button labels. Polls can include answer options, checklists include tasks and dice expose their value. Contact and location messages expose only the kind of content. Unsupported message types use `other`.
 
 ## Retrieve media
 
@@ -47,7 +48,7 @@ For a browser player, request a signed link on your backend with `media:read` an
 
 ## Write with explicit permissions
 
-Use a disposable chat and a separately authorized token for these examples. Every successful send is visible from the signed-in Telegram account. Confirm the target first. The [permission matrix](permissions.md) names the required scopes.
+Use a disposable chat and a separately authorized token for these examples. The [publishing guide](publishing.md) covers user-account posts and optional bot sends. Confirm the target first. The [permission matrix](permissions.md) names the required scopes.
 
 ```bash
 # Send and capture the final Telegram message ID. This requires jq.
@@ -69,7 +70,10 @@ request_octogram --form "file=@$attachment" --form-string 'kind=document' \
 
 | Operation under `/v1/chats/{id}` | Request body | Success |
 | --- | --- | --- |
-| `POST /messages` | JSON `text`, optional string `reply_to` and forum `topic_id` | 201 and receipt |
+| `POST /messages` | JSON `text` or `content`, optional buttons, formatting, reply, topic and send options | 201 and receipt |
+| `POST /albums` | Repeated multipart files and ordered JSON options | 201 and ordered IDs |
+| `POST /forwards` | Source chat and message or story ID with both chats authorized | 201 and receipt |
+| `POST /bot-messages` | Allowed Bot API method and parameters, separate bot required | 201 and Bot API message IDs |
 | `POST /media` | Multipart `file`, optional `kind`, `caption` and `reply_to` | 201 and receipt |
 | `PATCH /messages/{mid}` | JSON `text` | 200 and receipt |
 | `DELETE /messages/{mid}` | Empty. Requests deletion for everyone. | 204 |
@@ -78,9 +82,11 @@ request_octogram --form "file=@$attachment" --form-string 'kind=document' \
 
 A receipt contains `chat_id` and `id`. Replies inherit the parent message's topic. A conflicting topic or unavailable reply target fails before sending. Deleting requires Telegram permission to delete for everyone. A ban can delete the user's message history. Unbanning does not add the user back.
 
-Uploads accept one nonempty file up to 50 MiB with a plain filename. Select `document` (default), `photo`, `video` or `audio`. JSON bodies are limited to 64 KiB. Telegram can impose additional limits and rights checks.
+Uploads accept one nonempty file up to 50 MiB with a plain filename. Select `document` (default), `photo`, `video`, `audio`, `voice`, `video_note`, `animation` or `sticker`. JSON bodies are limited to 64 KiB. Telegram can impose additional limits and rights checks.
 
 ## Listen for changes
+
+For signed HTTP POST delivery, follow the [webhook guide](webhooks.md). To keep an SSE connection open instead, use the following command.
 
 ```bash
 request_octogram --no-buffer "$base/chats/$chat/events"
@@ -90,4 +96,4 @@ Each SSE data frame has type `new`, `edited` or `deleted`, a string `chat_id` an
 
 ## Error handling
 
-Expect JSON such as `{"error":{"code":"access_denied"}}`. Invalid input returns 400, 413, 415 or 422. An invalid or expired token returns 401. Missing permissions return 403. Missing objects may return 404 or a Telegram request error. Back off on 429. Upstream or availability failures return 502 or 503. A timeout after a write can leave delivery uncertain. **Check history before repeating any write.** OctoGram never retries a send automatically.
+Expect JSON such as `{"error":{"code":"access_denied"}}`. Invalid input returns 400, 413, 415 or 422. An invalid or expired token returns 401. Missing permissions return 403. Missing objects may return 404 or a Telegram request error. On 429, respect `Retry-After` and [request limits](permissions.md#request-limits). Upstream or availability failures return 502 or 503. A timeout after a write can leave delivery uncertain. **Check history before repeating any write.** OctoGram never retries a send automatically.
