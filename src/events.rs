@@ -22,7 +22,10 @@ const REQUIRED: &[&str] = &["events:read", "messages:read"];
 /// TDLib only guarantees full supergroup/channel updates for open chats.
 /// Balance every successful open even if the HTTP client drops the request
 /// before the open completes. TDLib tracks concurrent opens per chat.
-async fn open_chat(td: Arc<dyn Telegram>, id: i64) -> Result<oneshot::Sender<()>, Error> {
+pub(crate) async fn open_chat(
+    td: Arc<dyn Telegram>,
+    id: i64,
+) -> Result<oneshot::Sender<()>, Error> {
     let (started, ready) = oneshot::channel();
     let (lease, closed) = oneshot::channel();
     tokio::spawn(async move {
@@ -86,7 +89,7 @@ pub async fn subscribe(
         .into_response())
 }
 
-fn project(id: i64, update: &Value) -> Option<Value> {
+pub(crate) fn project(id: i64, update: &Value) -> Option<Value> {
     let tag = update["@type"].as_str()?;
     let (event, raw) = match tag {
         "updateNewMessage" | "updateMessageSendSucceeded" => ("new", &update["message"]),

@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 mod rendition;
+mod structured;
 use rendition::Attachment;
 pub(crate) use rendition::{attachment_id, largest_photo, rendition, Rendition};
 
@@ -262,7 +263,7 @@ fn project(raw: &Value, sender: Option<&Value>) -> Result<Value, Error> {
     } else {
         None
     };
-    Ok(json!({
+    let mut message = json!({
         "id":id.to_string(), "chat_id":chat_id.to_string(), "type":kind,
         "date":raw["date"].as_i64(), "edit_date":raw["edit_date"].as_i64(),
         "outgoing":raw["is_outgoing"].as_bool(), "reply_to":reply_to,
@@ -270,7 +271,11 @@ fn project(raw: &Value, sender: Option<&Value>) -> Result<Value, Error> {
         "author_signature":raw["author_signature"].as_str().filter(|s| !s.is_empty() && !protected),
         "text":content["text"]["text"].as_str(), "caption":content["caption"]["text"].as_str(),
         "media":media.map(|item| item.metadata(chat_id, id))
-    }))
+    });
+    if !protected {
+        structured::project(content, &raw["reply_markup"], &mut message);
+    }
+    Ok(message)
 }
 
 #[cfg(test)]

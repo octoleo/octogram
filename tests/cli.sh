@@ -15,6 +15,7 @@ cleanup() {
 }
 trap cleanup EXIT
 unset OCTOGRAM_OIDC_ISSUER OCTOGRAM_OIDC_AUDIENCE OCTOGRAM_OIDC_ONLY
+unset OCTOGRAM_BOT_TOKEN OCTOGRAM_TRUSTED_PROXY
 unset TELEGRAM_API_ID TELEGRAM_API_HASH OCTOGRAM_DB_KEY
 export OCTOGRAM_TDLIB="$work/tdjson.so" OCTOGRAM_STATE_DIR="$work/state" OCTOGRAM_FIXTURE=ready
 cc -shared -fPIC -pthread -Wall -Wextra -Werror "$root/tests/tdjson.c" -o "$OCTOGRAM_TDLIB"
@@ -87,10 +88,33 @@ id=$("$binary" token list | jq -er '.[] | select(.name == "feed") | .id')
 "$binary" token revoke "$id"
 request 401 /v1/chats/-42/messages
 
+# All-chats is opt-in. Discovery covers both lists and remains read-only.
+token=$("$binary" token create --name discovery --all-chats --scope chats:read --expires 1h)
+request 200 '/v1/chats?limit=1'
+jq -e '.next_offset == 1 and [.data[].id] == ["-42"]' "$work/body" >/dev/null
+request 200 '/v1/chats?limit=1&offset=1'
+jq -e '.next_offset == null and [.data[].id] == ["314"]' "$work/body" >/dev/null
+request 400 '/v1/chats?limit=101'
+request 200 /v1/chats/314
+request 403 /v1/chats/0
+request 403 /v1/chats/-2000000000000
+request 403 /v1/chats/-42/messages
+request 403 /v1/chats/314/messages --json '{"text":"denied"}'
+"$binary" token list | jq -e '.[] | select(.name == "discovery") | .chats == "all"' >/dev/null
+
+# Normal publish permission never implies bot access. Even a fully authorized
+# bot send requires an explicitly configured bot and an authorized target.
+bot_body='{"method":"sendMessage","params":{"text":"test"}}'
+token=$("$binary" token create --name writer --chat -42 --scope messages:send --expires 1h)
+request 403 /v1/chats/-42/bot-messages --json "$bot_body"
+token=$("$binary" token create --name admin --chat -42 --all-scopes --expires 1h)
+request 403 /v1/chats/314/bot-messages --json "$bot_body"
+request 503 /v1/chats/-42/bot-messages --json "$bot_body"
+
 # A backend signs the link, then a browser seeks without a bearer credential.
 mkdir -p "$OCTOGRAM_STATE_DIR/files"
 printf 'seek' | dd of="$OCTOGRAM_STATE_DIR/files/partial" bs=1 seek=65536 status=none
-token=$("$binary" token create --name player --chat -42 \
+token=$("$binary" token create --name player --all-chats \
     --scope messages:read,media:read,media:sign --expires 1h)
 request 200 /v1/chats/-42/messages/18
 stream=$(jq -er '.media.stream_url' "$work/body")
@@ -109,3 +133,15 @@ request 401 "$signed" --range 65536-65539
 kill -TERM "$pid"
 wait "$pid"
 pid=
+
+# Operator-only configuration never needs the Telegram session. Validate and
+# inspect the saved settings without starting workers or contacting a receiver.
+printf '%s\n' '[{"name":"news","chat":-42,"url":"https://example.org/receiver","secret":"0123456789abcdef0123456789abcdef"}]' |
+    "$binary" webhook configure
+[[ $(stat -c %a "$OCTOGRAM_STATE_DIR/webhooks.json") == 600 ]]
+"$binary" webhook list | jq -e 'length == 1 and (.[0] | .chat == "-42" and
+    .payload == "event" and .events == ["new"] and .signed and
+    (has("url") or has("secret") or has("bearer") | not))' >/dev/null
+"$binary" webhook status | jq -e '.pending == 0' >/dev/null
+printf '[]\n' | "$binary" webhook configure
+"$binary" webhook list | jq -e 'length == 0' >/dev/null

@@ -20,6 +20,8 @@ const SCOPES: &[&str] = &[
     "chats:manage",
     "messages:read",
     "messages:send",
+    "messages:forward",
+    "bots:send",
     "messages:edit",
     "messages:delete",
     "media:read",
@@ -74,11 +76,27 @@ pub struct Policy {
     #[arg(long)]
     name: String,
     /// Signed Telegram chat ID. Repeat for additional chats.
-    #[arg(long = "chat", required = true, allow_negative_numbers = true)]
+    #[arg(
+        long = "chat",
+        required_unless_present = "all_chats",
+        conflicts_with = "all_chats",
+        allow_negative_numbers = true
+    )]
     chats: Vec<i64>,
+    /// Grant the selected scopes in every supported cloud chat, including future chats.
+    #[arg(long)]
+    all_chats: bool,
     /// Comma-separated permissions, e.g. messages:read,media:read.
-    #[arg(long = "scope", required = true, value_delimiter = ',')]
+    #[arg(
+        long = "scope",
+        required_unless_present = "all_scopes",
+        conflicts_with = "all_scopes",
+        value_delimiter = ','
+    )]
     scopes: Vec<String>,
+    /// Include every currently defined API permission, including deletion and administration.
+    #[arg(long)]
+    all_scopes: bool,
     /// Lifetime, e.g. 1h or 365d.
     #[arg(long, value_name = "DURATION")]
     expires: humantime::Duration,
@@ -89,11 +107,41 @@ fn now() -> Result<u64> {
 }
 
 impl Policy {
-    fn deadline(&self) -> Result<u64> {
-        now()?
+    fn into_grant(self) -> Result<(String, Grant)> {
+        let expires = now()?
             .checked_add(self.expires.as_secs())
-            .context("expiry overflow")
+            .context("expiry overflow")?;
+        let chats = if self.all_chats {
+            Chats::All
+        } else {
+            Chats::Selected(self.chats)
+        };
+        // Snapshot permissions at issue time. Upgrades must never expand an old grant.
+        let scopes = if self.all_scopes {
+            SCOPES.iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            self.scopes
+        };
+        Ok((
+            self.name,
+            Grant {
+                id: 0,
+                chats,
+                scopes,
+                expires,
+            },
+        ))
     }
+}
+
+/// Preserve the original JSON arrays in SQLite. Only the explicit string
+/// "all" grants account-wide access. Even an empty array grants nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum Chats {
+    #[serde(rename = "all")]
+    All,
+    #[serde(untagged)]
+    Selected(Vec<i64>),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -101,29 +149,36 @@ pub struct Grant {
     /// Internal handle for rechecking short-lived media links. Never a credential.
     #[serde(skip)]
     pub id: i64,
-    pub chats: Vec<i64>,
+    pub chats: Chats,
     pub scopes: Vec<String>,
     pub expires: u64,
 }
 
 impl Grant {
     fn read(row: &Row<'_>) -> Result<Self> {
+        let raw: String = row.get("chats")?;
+        let chats = match raw.as_str() {
+            r#""all""# => Chats::All,
+            _ => Chats::Selected(serde_json::from_str(&raw)?),
+        };
         Ok(Self {
             id: row.get("id")?,
-            chats: serde_json::from_str(&row.get::<_, String>("chats")?)?,
+            chats,
             scopes: serde_json::from_str(&row.get::<_, String>("scopes")?)?,
             expires: row.get("expires")?,
         })
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(!self.chats.is_empty(), "at least one chat is required");
-        for &id in &self.chats {
-            ensure!(id != 0, "chat ID cannot be zero");
-            ensure!(
-                valid_chat(id),
-                "chat ID {id} is outside the supported cloud chat ranges"
-            );
+        if let Chats::Selected(ids) = &self.chats {
+            ensure!(!ids.is_empty(), "at least one chat is required");
+            for &id in ids {
+                ensure!(id != 0, "chat ID cannot be zero");
+                ensure!(
+                    valid_chat(id),
+                    "chat ID {id} is outside the supported cloud chat ranges"
+                );
+            }
         }
         ensure!(!self.scopes.is_empty(), "at least one scope is required");
         for scope in &self.scopes {
@@ -200,8 +255,8 @@ impl Store {
     pub fn run(&self, cmd: TokenCommand) -> Result<()> {
         match cmd {
             TokenCommand::Create(policy) => {
-                let expires = policy.deadline()?;
-                let token = self.issue(&policy.name, policy.chats, policy.scopes, expires)?;
+                let (name, grant) = policy.into_grant()?;
+                let token = self.issue_grant(&name, &grant)?;
                 println!("{token}");
             }
             TokenCommand::List => println!("{}", serde_json::to_string_pretty(&self.list()?)?),
@@ -217,19 +272,15 @@ impl Store {
                         "OIDC issuer and subject must be explicit"
                     );
                 }
-                let grant = Grant {
-                    id: 0,
-                    expires: policy.deadline()?,
-                    chats: policy.chats,
-                    scopes: policy.scopes,
-                };
-                self.save(&policy.name, &grant, None, Some((&issuer, &sub)))?;
+                let (name, grant) = policy.into_grant()?;
+                self.save(&name, &grant, None, Some((&issuer, &sub)))?;
             }
             TokenCommand::RevokeOidc { issuer, sub } => self.revoke(None, Some((&issuer, &sub)))?,
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn issue(
         &self,
         name: &str,
@@ -239,15 +290,19 @@ impl Store {
     ) -> Result<String> {
         let grant = Grant {
             id: 0,
-            chats,
+            chats: Chats::Selected(chats),
             scopes,
             expires,
         };
+        self.issue_grant(name, &grant)
+    }
+
+    fn issue_grant(&self, name: &str, grant: &Grant) -> Result<String> {
         let mut bytes = [0_u8; 32];
         OsRng.try_fill_bytes(&mut bytes)?;
         let token = format!("og_{}", URL_SAFE_NO_PAD.encode(bytes));
         let digest = Sha256::digest(token.as_bytes());
-        self.save(name, &grant, Some(&digest[..]), None)?;
+        self.save(name, grant, Some(&digest[..]), None)?;
         Ok(token)
     }
 
@@ -374,6 +429,58 @@ mod tests {
         command: TokenCommand,
     }
 
+    #[tokio::test]
+    async fn all_chats_and_all_scopes_are_independent_and_explicit() -> Result<()> {
+        let parse = |selection: &[&str]| {
+            let mut args = vec!["token", "create", "--name", "test", "--expires", "1h"];
+            args.extend_from_slice(selection);
+            Cli::try_parse_from(args)
+        };
+        for invalid in [
+            &["--all-chats"][..],
+            &["--all-scopes"],
+            &["--all-chats", "--chat", "42", "--all-scopes"],
+            &["--all-scopes", "--scope", "messages:read", "--all-chats"],
+        ] {
+            assert!(parse(invalid).is_err());
+        }
+        let dir = tempdir()?;
+        let store = Store::open(dir.path())?;
+        let issue = |selection: &[&str]| -> Result<Grant> {
+            let TokenCommand::Create(policy) = parse(selection)?.command else {
+                unreachable!()
+            };
+            let (name, grant) = policy.into_grant()?;
+            let token = store.issue_grant(&name, &grant)?;
+            store.lookup(&token)?.context("grant missing")
+        };
+        let feed = issue(&["--all-chats", "--scope", "messages:read"])?;
+        assert_eq!(feed.chats, Chats::All);
+        for id in [-1001234567890, -77, 42] {
+            assert!(feed.require(id, &["messages:read"]).is_ok());
+            assert!(feed.require(id, &["messages:send"]).is_err());
+        }
+        let admin = issue(&["--chat", "-77", "--all-scopes"])?;
+        assert!(admin.require(-77, SCOPES).is_ok());
+        assert!(admin.require(42, &["messages:read"]).is_err());
+        let full = issue(&["--all-chats", "--all-scopes"])?;
+        assert!(full.require(42, SCOPES).is_ok());
+        for id in [0, i64::MAX, -2_000_000_000_000] {
+            assert!(full.require(id, &["messages:read"]).is_err());
+        }
+        let listed = serde_json::to_value(store.list()?)?;
+        assert_eq!(listed[0]["chats"], "all");
+        assert_eq!(listed[1]["chats"], serde_json::json!([-77]));
+        assert_eq!(listed[2]["scopes"], serde_json::json!(SCOPES));
+        assert_eq!(store.active(full.id).await.unwrap().chats, Chats::All);
+        store.run(TokenCommand::Revoke { id: full.id })?;
+        assert_eq!(
+            store.active(full.id).await.unwrap_err(),
+            crate::Error::Unauthorized
+        );
+        Ok(())
+    }
+
     #[test]
     fn bearer_is_stored_as_a_digest_and_revocation_crosses_connections() -> Result<()> {
         let dir = tempdir()?;
@@ -388,7 +495,7 @@ mod tests {
         )?;
         assert!(token.starts_with("og_"));
         let grant = server.lookup(&token)?.unwrap();
-        assert_eq!(grant.chats, [-100123]);
+        assert_eq!(grant.chats, Chats::Selected(vec![-100123]));
         assert_eq!(grant.scopes, ["messages:read"]);
         assert_eq!(grant.expires, expires);
         assert!(server.lookup(&format!("og_{}", "x".repeat(43)))?.is_none());
@@ -435,7 +542,7 @@ mod tests {
         assert!(store.oidc(issuer, "App")?.is_none());
         assert!(store.oidc("https://other.example.test", "app")?.is_none());
         let user = store.oidc(issuer, "app")?.unwrap();
-        assert_eq!(user.chats, [-100123, 42]);
+        assert_eq!(user.chats, Chats::Selected(vec![-100123, 42]));
         assert_eq!(user.scopes, ["messages:read", "media:read"]);
         assert_eq!(store.active(user.id).await.unwrap().chats, user.chats);
         grant(issuer, "messages:read")?;
