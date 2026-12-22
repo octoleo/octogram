@@ -47,6 +47,11 @@ impl Telegram for Fixture {
     async fn request(&self, req: Value) -> Result<Value> {
         self.0.fetch_add(1, Ordering::Relaxed);
         match req["@type"].as_str() {
+            Some("getFullRichMessage") if req["chat_id"] == -7 && req["message_id"] == 42 => {
+                Ok(json!({"@type":"richMessage","is_full":true,"blocks":[{
+                    "@type":"pageBlockParagraph","text":{"@type":"richTextPlain","text":"complete"}
+                }]}))
+            }
             Some("getMessage") if req["chat_id"] == -7 && req["message_id"] == 42 => Ok(message()),
             Some("getUser") => Ok(json!({"id":7,"first_name":"Reader","phone_number":"private"})),
             _ => anyhow::bail!("unexpected request"),
@@ -201,4 +206,30 @@ async fn one_chat_lease_routes_only_matching_updates_to_independent_queues() -> 
     );
     assert_eq!(payloads[1]["message"]["text"], "hello");
     Ok(())
+}
+
+#[tokio::test]
+async fn partial_rich_content_is_expanded_only_for_visible_full_deliveries() {
+    let td = Fixture::default();
+    let mut update = json!({"@type":"updateNewMessage","message":message()});
+    update["message"]["sender_id"] = Value::Null;
+    update["message"]["content"] =
+        json!({"@type":"messageRichMessage","message":{"is_full":false,"blocks":[]}});
+    let mut hooks = [test_hook()];
+    let event = deliveries(&td, -7, &hooks, &update).await;
+    assert!(event[0].1.get("message").is_none());
+    assert_eq!(td.0.load(Ordering::Relaxed), 0);
+    hooks[0].payload = Payload::Message;
+    let full = deliveries(&td, -7, &hooks, &update).await;
+    assert_eq!(full[0].1["message"]["text"], "complete");
+    update["message"]["can_be_saved"] = json!(false);
+    let redacted = deliveries(&td, -7, &hooks, &update).await;
+    assert_eq!(redacted[0].1["message"]["type"], "restricted");
+    assert_eq!(td.0.load(Ordering::Relaxed), 1);
+    update["message"] = message();
+    update["message"]["content"]["text"]["text"] = json!("x".repeat(outbox::MAX_PAYLOAD));
+    let big = deliveries(&td, -7, &hooks, &update).await;
+    assert_eq!(big[0].1["message_unavailable"], true);
+    assert_eq!(big[0].1["message_ids"], json!(["42"]));
+    assert!(big[0].1.get("message").is_none());
 }

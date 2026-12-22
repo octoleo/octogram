@@ -58,9 +58,15 @@ impl Bot {
             "https://api.telegram.org/bot{}/{}",
             self.token, request.method
         );
-        let mut response = self
-            .client
-            .post(url)
+        Self::submit(self.client.post(url), chat, request).await
+    }
+
+    async fn submit(
+        builder: reqwest::RequestBuilder,
+        chat: i64,
+        request: Publish,
+    ) -> Result<Value, Error> {
+        let mut response = builder
             .json(&request.params)
             .send()
             .await
@@ -323,5 +329,41 @@ mod tests {
             json!({"chat_id":"-7","bot_message_ids":["42"]})
         );
         assert_eq!(receipt(-8, &response, false), Err(Error::Upstream));
+    }
+
+    #[tokio::test]
+    async fn posts_keyboard_to_the_authorized_chat_and_projects_only_the_receipt() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/sendMessage", listener.local_addr()?);
+        let router = axum::Router::new().route(
+            "/sendMessage",
+            axum::routing::post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["chat_id"], -7);
+                assert_eq!(body["text"], "Review");
+                assert_eq!(
+                    body["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+                    "accept:17"
+                );
+                Json(
+                    json!({"ok":true,"result":{"chat":{"id":-7},"message_id":17,"text":"private"}}),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let mut msg = request(
+            "sendMessage",
+            json!({"text":"Review","reply_markup":{"inline_keyboard":[[{"text":"Accept","callback_data":"accept:17"}]]}}),
+        );
+        msg.prepare(&grant(), -7).unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let receipt = Bot::submit(client.post(url), -7, msg).await.unwrap();
+        server.abort();
+        assert_eq!(receipt, json!({"chat_id":"-7","bot_message_ids":["17"]}));
+        Ok(())
     }
 }

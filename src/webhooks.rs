@@ -331,7 +331,13 @@ async fn deliveries<'a>(
             }
         };
         match tokio::time::timeout(Duration::from_secs(5), message).await {
-            Ok(Ok(value)) => full["message"] = value,
+            Ok(Ok(value)) => {
+                full["message"] = value;
+                if full.to_string().len() > outbox::MAX_PAYLOAD {
+                    full = event.clone();
+                    full["message_unavailable"] = json!(true);
+                }
+            }
             _ => full["message_unavailable"] = json!(true),
         }
     }

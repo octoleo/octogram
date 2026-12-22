@@ -25,7 +25,7 @@ pub(super) use transport::validate_url;
 use transport::Outcome;
 
 const MAX_ATTEMPTS: u32 = 8;
-const MAX_PAYLOAD: usize = 256 * 1024;
+pub(super) const MAX_PAYLOAD: usize = 256 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JOBS: usize = 10_000;
 const PER_HOOK: usize = 1_000;
