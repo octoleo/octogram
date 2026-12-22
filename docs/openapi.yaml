@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: OctoGram
-  version: 0.1.0
+  version: 0.2.1
   description: |
     Each instance serves one Telegram user. The operator grants exact chat IDs
     and permissions through the CLI. Telegram also enforces the user's rights.

@@ -1,6 +1,7 @@
 /target/
 .env
 .env.*
+!/.env.example
 /.octogram/
 /.codex/
 *.sqlite3*

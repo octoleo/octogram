@@ -2,11 +2,11 @@
 
 Give a PHP script or JavaScript service read-only access to one Telegram feed, or authorize an application to publish to specific chats. OctoGram runs a Telegram **user account** through [TDLib](https://core.telegram.org/tdlib) and exposes a Rust/Axum REST API. No bot token is required. This is an independent client that uses the Telegram API.
 
-[Install with APT](docs/apt.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
+[Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
 
 ## 1. Install
 
-**Ubuntu 24.04 or 26.04, amd64.** Once the first release is published, use the OctoLeo VDM feed. If you already receive OctoVault or JoomChecker from this feed, run the following commands. Otherwise [add the signing key and repository once](docs/apt.md#add-the-repository-once).
+**Ubuntu 24.04 or 26.04, amd64.** Use the OctoLeo VDM feed. If you already receive OctoVault or JoomChecker from this feed, run the following commands. Otherwise [add the signing key and repository once](docs/apt.md#add-the-repository-once).
 
 ```bash
 sudo apt update
@@ -14,16 +14,23 @@ sudo apt install octogram
 octogram doctor
 ```
 
-**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its `SHA256SUMS-ubuntu…` manifest from [Releases](https://github.com/octoleo/octogram/releases). Both formats include TDLib. For example, to install the first Noble package from the directory containing your two downloads, run the following.
+**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its `SHA256SUMS-ubuntu…` manifest from [Releases](https://github.com/octoleo/octogram/releases). Both formats include TDLib. For example, to install the Noble package from the directory containing your two downloads, run the following.
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS-ubuntu24.04 &&
-sudo apt install ./octogram_0.1.0_ubuntu24.04_amd64.deb
+sudo apt install ./octogram_0.2.1_ubuntu24.04_amd64.deb
 ```
 
 For the archive, verify the matching manifest, extract into its own directory, and run `./octogram doctor` there. Keep the adjacent `lib/` folder. The systemd user unit is included in the Debian package.
 
-**Cargo or a checkout.** For a pre-release build, check out this branch and follow the [source installation guide](docs/tdlib.md). It builds the pinned TDLib library, then installs the Rust binary with `cargo install --path . --locked`. Cargo installations need a separate TDLib installation. After a release, you can also use `cargo install --git https://github.com/octoleo/octogram --tag v0.1.0 --locked` or, after publication to crates.io, `cargo install octogram --locked`.
+**Docker and Compose, Linux amd64.** The [Docker guide](docs/docker.md) covers sign-in, configuration, persistent storage and upgrades. The [Compose file](https://github.com/octoleo/octogram/blob/v0.2.1/compose.yaml) pins `ghcr.io/octoleo/octogram:0.2.1`. Use `:latest` to follow stable releases. The image includes TDLib. You can also [load it from GitHub Releases](docs/docker.md#load-the-github-release-archive).
+
+```bash
+docker pull ghcr.io/octoleo/octogram:0.2.1
+docker run --rm ghcr.io/octoleo/octogram:0.2.1 doctor
+```
+
+**Cargo or a checkout.** Install [TDLib](docs/tdlib.md) separately, then run `cargo install octogram --locked` from [crates.io](https://crates.io/crates/octogram) or `cargo install --git https://github.com/octoleo/octogram --tag v0.2.1 --locked` from this GitHub release. For an existing checkout use `cargo install --path . --locked`.
 
 ## 2. Connect Telegram
 
@@ -91,8 +98,9 @@ cargo test --locked
 cargo build --locked
 bash tests/cli.sh
 bash tests/apt.sh
+bash tests/github.sh
 ```
 
-The CLI test uses a local TDLib fixture. The [native smoke test](docs/tdlib.md) opens the real JSON library without Telegram credentials. See [release instructions](docs/releases.md) for GitHub, VDM APT and crates.io.
+The CLI test uses a local TDLib fixture. The [native smoke test](docs/tdlib.md) opens the real JSON library without Telegram credentials. See [release instructions](docs/releases.md) for GitHub, VDM APT, GHCR and crates.io.
 
 OctoGram is licensed under [Apache-2.0](LICENSE). Bundled TDLib uses the [Boost Software License 1.0](https://github.com/tdlib/td/blob/master/LICENSE_1_0.txt).
