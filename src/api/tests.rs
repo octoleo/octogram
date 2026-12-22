@@ -11,10 +11,13 @@ use std::{
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 
+mod playback;
+
 struct Mock {
     calls: Mutex<Vec<Value>>,
     updates: broadcast::Sender<Value>,
     file: PathBuf,
+    message: Mutex<Option<Value>>,
 }
 
 #[async_trait::async_trait]
@@ -30,13 +33,21 @@ impl Telegram for Mock {
                 json!({"messages":[{"id":27,"chat_id":chat,"can_be_saved":true,"content":{"@type":"messageText","text":{"text":"hello"}}}]})
             }
             "getMessage" => {
+                if let Some(message) = self.message.lock().unwrap().clone() {
+                    return Ok(message);
+                }
                 json!({"id":req["message_id"],"chat_id":chat,"can_be_saved":req["message_id"]!=19,"content":{"@type":"messageAudio","audio":{"audio":{"id":32}}}})
             }
             "getMessageProperties" => {
                 json!({"can_be_replied":true,"can_be_deleted_for_all_users":true,"can_be_edited":true})
             }
             "downloadFile" => {
-                json!({"id":32,"local":{"is_downloading_completed":true,"path":self.file}})
+                let path = if req["file_id"] == 33 {
+                    self.file.with_file_name("cover")
+                } else {
+                    self.file.clone()
+                };
+                json!({"id":req["file_id"],"local":{"is_downloading_completed":true,"path":path}})
             }
             "sendMessage" | "editMessageText" => json!({"@type":"message","id":27,"chat_id":chat}),
             "openChat" | "closeChat" | "deleteMessages" | "setChatTitle" | "banChatMember" => {
@@ -80,6 +91,7 @@ impl Fixture {
             calls: Mutex::new(Vec::new()),
             updates: broadcast::channel(16).0,
             file,
+            message: Mutex::new(None),
         });
         let app = router(App::new(
             mock.clone(),

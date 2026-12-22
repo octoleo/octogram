@@ -125,7 +125,9 @@ function octogramMediaHtml(array $message): string
 }
 ```
 
-A signed URL is a temporary credential. Keep the issuing response and HTML private, use `Cache-Control: private, no-store` and `Referrer-Policy: no-referrer`, and exclude query strings from logs. For long recordings and lazy loading, sign close to playback time. When the link expires, ask the backend for a fresh one, replace `src` and restore the previous playback position after metadata loads. A restart, grant replacement or revocation also invalidates links. A replaced file cannot be retrieved with the original ticket.
+A signed URL is a temporary credential. Keep the issuing response and HTML private, use `Cache-Control: private, no-store` and `Referrer-Policy: no-referrer`, and exclude query strings from logs. A restart, grant replacement or revocation invalidates links. A replaced file cannot be retrieved with the original ticket.
+
+For long recordings and lazy loading, sign close to playback time. An existing response can finish after the URL expires, but each new request, including a seek, needs a valid link. OctoGram continues to check the issuing grant and access token deadline as it sends chunks. If the link expires, ask your backend for a fresh one, replace `src` and restore the previous playback position after metadata loads.
 
 ## Seek and troubleshoot
 
