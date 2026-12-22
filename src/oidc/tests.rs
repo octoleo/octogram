@@ -167,12 +167,8 @@ async fn callers_share_an_in_progress_key_refresh() {
     assert!(caller.await.is_ok());
 }
 
-#[tokio::test]
-async fn effective_permissions_are_the_intersection_of_token_and_local_grant() -> Result<()> {
-    use crate::{
-        access::{Store, TokenCommand},
-        auth::authenticate,
-    };
+fn grant_alice(store: &crate::access::Store, scopes: &str) -> Result<()> {
+    use crate::access::TokenCommand;
     use clap::Parser;
 
     #[derive(Parser)]
@@ -180,18 +176,6 @@ async fn effective_permissions_are_the_intersection_of_token_and_local_grant() -
         #[command(subcommand)]
         command: TokenCommand,
     }
-
-    let dir = tempfile::tempdir()?;
-    let store = Store::open(dir.path())?;
-    let oidc = provider();
-    let mut payload = claims();
-    // Chat IDs from the bearer must never expand local access.
-    payload["chats"] = json!([-100123, -100456]);
-    let token = sign("at+jwt", "test", &payload);
-    assert!(matches!(
-        authenticate(&store, Some(&oidc), &token, true).await,
-        Err(crate::Error::Forbidden)
-    ));
 
     let command = Cli::try_parse_from([
         "token",
@@ -205,11 +189,33 @@ async fn effective_permissions_are_the_intersection_of_token_and_local_grant() -
         "--chat",
         "-100123",
         "--scope",
-        "messages:read,messages:send",
+        scopes,
         "--expires",
         "1h",
     ])?;
-    store.run(command.command)?;
+    store.run(command.command)
+}
+
+#[tokio::test]
+async fn effective_permissions_are_the_intersection_of_token_and_local_grant() -> Result<()> {
+    use crate::{
+        access::{Store, TokenCommand},
+        auth::authenticate,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let oidc = provider();
+    let mut payload = claims();
+    // Chat IDs from the bearer must never expand local access.
+    payload["chats"] = json!([-100123, -100456]);
+    let token = sign("at+jwt", "test", &payload);
+    assert!(matches!(
+        authenticate(&store, Some(&oidc), &token, true).await,
+        Err(crate::Error::Forbidden)
+    ));
+
+    grant_alice(&store, "messages:read,messages:send")?;
     let grant = authenticate(&store, Some(&oidc), &token, true)
         .await
         .ok()
@@ -240,5 +246,82 @@ async fn effective_permissions_are_the_intersection_of_token_and_local_grant() -
         authenticate(&store, Some(&oidc), &token, true).await,
         Err(crate::Error::Forbidden)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn oidc_media_links_require_both_scopes_and_follow_the_issuing_grant() -> Result<()> {
+    use crate::{
+        access::Store,
+        api::{router, App},
+    };
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    struct Audio;
+    #[async_trait::async_trait]
+    impl crate::Telegram for Audio {
+        async fn request(&self, req: Value) -> Result<Value> {
+            assert_eq!(req["@type"], "getMessage");
+            Ok(json!({
+                "id":17, "chat_id":-100123, "can_be_saved":true,
+                "content":{"@type":"messageAudio","audio":{
+                    "mime_type":"audio/mpeg","audio":{"id":7,"size":1234}
+                }}
+            }))
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Value> {
+            unreachable!()
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let app = router(App::new(
+        std::sync::Arc::new(Audio),
+        store.clone(),
+        Some(provider()),
+        true,
+        dir.path().to_owned(),
+    ));
+    let base = claims();
+    let issue = |scope: &str| {
+        let mut payload = base.clone();
+        payload["scope"] = json!(scope);
+        let token = sign("at+jwt", "test", &payload);
+        app.clone().oneshot(
+            Request::post("/v1/chats/-100123/messages/17/media/sign")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"kind":"stream","expires_in":900}"#))
+                .unwrap(),
+        )
+    };
+
+    for scope in ["media:read", "media:sign"] {
+        grant_alice(&store, scope)?;
+        assert_eq!(issue("media:read media:sign").await?.status(), 403);
+    }
+    grant_alice(&store, "media:read,media:sign")?;
+    for scope in ["media:read", "media:sign"] {
+        assert_eq!(issue(scope).await?.status(), 403);
+    }
+    let response = issue("media:read media:sign").await?;
+    assert_eq!(response.status(), 200);
+    let signed: Value = serde_json::from_slice(&to_bytes(response.into_body(), 2048).await?)?;
+    assert_eq!(signed["expires_at"], base["exp"]);
+    let url = signed["url"].as_str().context("missing signed URL")?;
+    let head = || {
+        app.clone()
+            .oneshot(Request::head(url).body(Body::empty()).unwrap())
+    };
+    assert_eq!(head().await?.status(), 200);
+
+    // Replacing even an identical grant must invalidate earlier links.
+    grant_alice(&store, "media:read,media:sign")?;
+    assert_eq!(head().await?.status(), 401);
     Ok(())
 }

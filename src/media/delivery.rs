@@ -129,13 +129,13 @@ pub(crate) async fn deliver(
             yield Ok(first);
             while offset < span.end {
                 let Ok(chunk) = read(&app, &mut local, file.file_id, offset, span.end - offset).await else {
-                        yield Err(io::Error::other("media transfer failed"));
+                    yield Err(io::Error::other("media transfer failed"));
                     break;
                 };
-                if permission.check(&app).await.is_err() {
-                        yield Err(io::Error::other("media access ended"));
+                if permission.check_issuer(&app).await.is_err() {
+                    yield Err(io::Error::other("media access ended"));
                     break;
-                };
+                }
                 offset += chunk.len() as u64;
                 yield Ok(chunk);
             }

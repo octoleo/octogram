@@ -42,6 +42,7 @@ fn default_ttl() -> u64 {
 struct Claims {
     grant: i64,
     exp: u64,
+    issuer_expires: u64,
     path: String,
     asset: String,
 }
@@ -77,6 +78,7 @@ pub(crate) async fn sign(
     let claims = Claims {
         grant: grant.id,
         exp: grant.expires.min(issued + spec.expires_in),
+        issuer_expires: grant.expires,
         asset: identity(&file, &path),
         path,
     };
@@ -103,7 +105,7 @@ pub(crate) struct Query {
 pub(super) struct Permission {
     grant: i64,
     chat: i64,
-    expires: u64,
+    issuer_expires: u64,
     ticket: Option<Claims>,
 }
 
@@ -124,7 +126,7 @@ impl Permission {
             return Ok(Self {
                 grant: grant.id,
                 chat,
-                expires: grant.expires,
+                issuer_expires: grant.expires,
                 ticket: None,
             });
         };
@@ -146,7 +148,7 @@ impl Permission {
         let permission = Self {
             grant: claims.grant,
             chat,
-            expires: claims.exp,
+            issuer_expires: claims.issuer_expires,
             ticket: Some(claims),
         };
         permission.check(app).await?;
@@ -165,7 +167,20 @@ impl Permission {
     }
 
     pub(super) async fn check(&self, app: &App) -> Result<(), Error> {
-        if self.expires <= now() {
+        if self
+            .ticket
+            .as_ref()
+            .is_some_and(|ticket| ticket.exp <= now())
+        {
+            return Err(Error::Unauthorized);
+        }
+        self.check_issuer(app).await
+    }
+
+    /// The URL authorizes starting a response, not its transfer speed. Keep
+    /// checking the issuing grant and the original OAuth deadline mid-stream.
+    pub(super) async fn check_issuer(&self, app: &App) -> Result<(), Error> {
+        if self.issuer_expires <= now() {
             return Err(Error::Unauthorized);
         }
         let scopes = if self.ticket.is_some() { SIGN } else { READ };
