@@ -23,7 +23,9 @@ pub struct App {
     pub oidc: Option<Oidc>,
     pub oidc_only: bool,
     pub root: PathBuf,
-    pub transfers: tokio::sync::Semaphore,
+    pub transfers: Arc<tokio::sync::Semaphore>,
+    pub file_locks: [tokio::sync::Mutex<()>; 32],
+    pub media_secret: [u8; 32],
 }
 
 impl App {
@@ -40,7 +42,9 @@ impl App {
             oidc,
             oidc_only,
             root,
-            transfers: tokio::sync::Semaphore::new(8),
+            transfers: Arc::new(tokio::sync::Semaphore::new(8)),
+            file_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            media_secret: rand::random(),
         })
     }
     pub async fn verify(&self, bearer: &str) -> Result<Grant, Error> {
@@ -62,7 +66,7 @@ pub fn router(app: Arc<App>) -> Router {
             "/chats/{id}/messages/{mid}",
             get(message).patch(edit).delete(delete),
         )
-        .route("/chats/{id}/messages/{mid}/media", get(media::download))
+        .route("/chats/{id}/messages/{mid}/media/sign", post(media::sign))
         .route(
             "/chats/{id}/media",
             post(media::upload).layer(DefaultBodyLimit::max(media::MAX_UPLOAD + 64 * 1024)),
@@ -79,6 +83,22 @@ pub fn router(app: Arc<App>) -> Router {
             get(media::sponsor_photo),
         )
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
+    // Only these three GET/HEAD handlers accept an alternative to bearer
+    // authentication. Never install a ticket as a general-purpose Grant.
+    let media_route = |kind: media::MediaKind| get(media::deliver).layer(Extension(kind));
+    let api = api
+        .route(
+            "/chats/{id}/messages/{mid}/media",
+            media_route(media::MediaKind::Download),
+        )
+        .route(
+            "/chats/{id}/messages/{mid}/stream",
+            media_route(media::MediaKind::Stream),
+        )
+        .route(
+            "/chats/{id}/messages/{mid}/thumbnail",
+            media_route(media::MediaKind::Thumbnail),
+        );
     Router::new()
         .nest("/v1", api)
         .route("/healthz", get(health))

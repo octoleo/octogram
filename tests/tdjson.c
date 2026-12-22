@@ -74,6 +74,23 @@ void td_send(int client, const char *request) {
                  "\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"hello\"}}}]");
     } else if (CALL("getUser")) {
         emit(id, "\"@type\":\"user\",\"id\":7,\"first_name\":\"Reader\",\"phone_number\":\"private-number\"");
+    } else if (CALL("getMessage")) {
+        assert(strstr(request, "\"chat_id\":-42,") && strstr(request, "\"message_id\":18"));
+        emit(id, "\"@type\":\"message\",\"id\":18,\"chat_id\":-42,\"can_be_saved\":true,"
+                 "\"content\":{\"@type\":\"messageAudio\",\"audio\":{\"mime_type\":\"audio/mpeg\","
+                 "\"audio\":{\"id\":81,\"size\":1048576,\"remote\":{\"unique_id\":\"song\"}}}}");
+    } else if (CALL("downloadFile")) {
+        // Only the four requested bytes exist in the sparse cache.
+        assert(strstr(request, "\"file_id\":81,") && strstr(request, "\"offset\":65536,"));
+        assert(strstr(request, "\"limit\":4,") && strstr(request, "\"synchronous\":true"));
+        char fields[768];
+        int n = snprintf(fields, sizeof fields,
+                         "\"@type\":\"file\",\"id\":81,\"size\":1048576,"
+                         "\"local\":{\"path\":\"%s/files/partial\",\"is_downloading_completed\":false,"
+                         "\"download_offset\":65536,\"downloaded_prefix_size\":4}",
+                         getenv("OCTOGRAM_STATE_DIR"));
+        assert(n > 0 && (size_t)n < sizeof fields);
+        emit(id, fields);
     } else {
         abort();
     }

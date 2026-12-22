@@ -61,7 +61,7 @@ request() {
         --header @- --output "$work/body" --write-out '%{http_code}' "http://$listen$path" "$@" \
         <<<"${token:+Authorization: Bearer $token}")
     if [[ $status != "$expected" ]]; then
-        echo "$path expected $expected, got $status" >&2
+        echo "${path%%\?*} expected $expected, got $status" >&2
         exit 1
     fi
 }
@@ -82,9 +82,30 @@ if grep -q 'private-number' "$work/body"; then exit 1; fi
 )
 request 403 /v1/chats/314/messages
 request 403 /v1/chats/-42/messages --json '{"text":"denied"}'
+request 403 /v1/chats/-42/messages/18/media/sign --json '{"kind":"stream"}'
 id=$("$binary" token list | jq -er '.[] | select(.name == "feed") | .id')
 "$binary" token revoke "$id"
 request 401 /v1/chats/-42/messages
+
+# A backend signs the link, then a browser seeks without a bearer credential.
+mkdir -p "$OCTOGRAM_STATE_DIR/files"
+printf 'seek' | dd of="$OCTOGRAM_STATE_DIR/files/partial" bs=1 seek=65536 status=none
+token=$("$binary" token create --name player --chat -42 \
+    --scope messages:read,media:read,media:sign --expires 1h)
+request 200 /v1/chats/-42/messages/18
+stream=$(jq -er '.media.stream_url' "$work/body")
+request 200 /v1/chats/-42/messages/18/media/sign --json '{"kind":"stream"}'
+signed=$(jq -er 'select(.expires_at > now) | .url' "$work/body")
+[[ $signed == "$stream?"* && $signed != *"$token"* ]]
+token=
+request 206 "$signed" --range 65536-65539 --dump-header "$work/headers"
+grep -qi '^content-range: bytes 65536-65539/1048576' "$work/headers"
+grep -qi '^content-type: audio/mpeg' "$work/headers"
+printf 'seek' | cmp - "$work/body"
+id=$("$binary" token list | jq -er '.[] | select(.name == "player") | .id')
+"$binary" token revoke "$id"
+request 401 "$signed" --range 65536-65539
+
 kill -TERM "$pid"
 wait "$pid"
 pid=

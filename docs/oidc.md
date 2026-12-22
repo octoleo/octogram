@@ -70,6 +70,13 @@ consumers need different chat lists. OctoGram intersects the granted scopes
 with the access token's scopes and uses the earlier expiry. A 15-minute
 token still expires after 15 minutes under this 365-day grant.
 
+For [temporary browser media URLs](media.md), include `media:sign` alongside
+`media:read` in the provider's allowed scopes, the access token request and
+the local grant. A signed link expires no later than the access token or the
+local grant. Replacing or revoking the local grant invalidates its links.
+A replacement receives a new numeric grant ID even when the permissions
+are unchanged. Check `octogram token list` for the current ID.
+
 The consumer can now send the access token as a bearer credential. Use HTTPS for
 remote connections or `http://127.0.0.1:8787` locally. This example passes the
 header to curl on stdin to keep the token out of the command line.

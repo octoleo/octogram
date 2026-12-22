@@ -2,7 +2,7 @@
 
 The default origin is `http://127.0.0.1:8787`. Use HTTPS for remote calls.
 Import [openapi.yaml](openapi.yaml) into your API client for request and response schemas.
-Use one `Authorization: Bearer` header per request. All routes except `GET /healthz` require a grant. A valid token cannot access IDs outside that grant. There is no endpoint for executing arbitrary TDLib requests.
+Use one `Authorization: Bearer` header per request. The three message media routes also accept a [temporary signed URL](media.md) in place of this header. All routes except `GET /healthz` require a grant. A valid token cannot access IDs outside that grant. There is no endpoint for executing arbitrary TDLib requests.
 
 ## Read and paginate
 
@@ -26,7 +26,10 @@ request_octogram "$base/chats/$chat/messages?limit=25&kind=audio"
 | `GET /v1/chats/{id}` | Chat ID, title and type |
 | `GET /v1/chats/{id}/messages` | Page with `data` and `next_before` |
 | `GET /v1/chats/{id}/messages/{mid}` | One normalized message |
-| `GET /v1/chats/{id}/messages/{mid}/media` | Binary attachment, with a content length |
+| `GET /v1/chats/{id}/messages/{mid}/media` | Original file as a download |
+| `GET /v1/chats/{id}/messages/{mid}/stream` | Inline media for a browser player or image |
+| `GET /v1/chats/{id}/messages/{mid}/thumbnail` | Available preview image |
+| `POST /v1/chats/{id}/messages/{mid}/media/sign` | Temporary link to one download, stream or thumbnail |
 | `GET /v1/chats/{id}/events` | Server-sent events for one chat |
 | `GET /v1/chats/{id}/sponsors` | [Channel display data and interactions](channel-display.md) |
 
@@ -35,6 +38,12 @@ request_octogram "$base/chats/$chat/messages?limit=25&kind=audio"
 - Set `q` to URL-encoded search text and `kind` to `audio`, `voice`, `document`, `photo` or `video`. Omit both for normal history. A text attachment is a document.
 - Message dates are Unix seconds. Plain text is in `text`, attachment descriptions in `caption`. The `media` object contains metadata, never a raw file ID or local path. The [PHP and Node.js clients](../examples/README.md) demonstrate paging and downloading files.
 - `sender` can be a person, a channel or null. A public username permits a `profile_url`. Anonymous posts cannot be traced to the individual behind them. Sender identity in another chat is never resolved by following a forwarded message. `restricted` rows omit content and sender. Unsupported message types use `other`.
+
+## Retrieve media
+
+Read the relative paths from `media.download_url`, `media.stream_url` and `media.thumbnail_url`. A null path means that version is unavailable. Reading the message requires `messages:read`. The paths contain no credentials and accessing them requires `media:read`. The three file routes accept `HEAD` and a single byte range on `GET`. Invalid or unsatisfiable ranges return 416.
+
+For a browser player, request a signed link on your backend with `media:read` and `media:sign`. The [media guide](media.md) covers signing, seeking, thumbnails and rendering in HTML. Sponsored media uses [separate routes](channel-display.md).
 
 ## Write with explicit permissions
 

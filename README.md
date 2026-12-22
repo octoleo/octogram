@@ -2,7 +2,7 @@
 
 Give a PHP script or JavaScript service read-only access to one Telegram feed, or authorize an application to publish to specific chats. OctoGram runs a Telegram **user account** through [TDLib](https://core.telegram.org/tdlib) and exposes a Rust/Axum REST API. No bot token is required. This is an independent client that uses the Telegram API.
 
-[Install with APT](docs/apt.md) · [API reference](docs/api.md) · [Permissions](docs/permissions.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
+[Install with APT](docs/apt.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
 
 ## 1. Install
 
@@ -73,6 +73,7 @@ Run `octogram token list` to see grant IDs and `octogram token revoke 1` to revo
 ## What the API covers
 
 - Read cloud conversations, groups and channels. Search, paginate, inspect sender profiles when available and download permitted media.
+- Use `media.download_url`, `media.stream_url` and `media.thumbnail_url` to retrieve available files, play audio or video with byte-range seeking and display previews. A backend with `media:read` and `media:sign` can [issue temporary browser links](docs/media.md) without exposing its API token.
 - Send text and files, reply in a chat or forum topic, edit text and delete messages. Rename chats, change descriptions and manage bans within Telegram's own permissions.
 - Subscribe to chat-specific change events. Use the [permission matrix](docs/permissions.md) to authorize each action separately.
 - Review the [OpenAPI definition](docs/openapi.yaml) and [channel display requirements](docs/channel-display.md) before building a user interface.
