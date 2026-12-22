@@ -113,7 +113,9 @@ function octogramMediaHtml(array $message): string
         return '<a href="' . $url('download') . '">Download file</a>';
     }
     $src = $url('stream');
-    if ($message['type'] === 'photo') {
+    $mime = strtolower(trim(explode(';', $media['mime_type'] ?? '', 2)[0]));
+    if ($message['type'] === 'photo'
+        || ($message['type'] === 'animation' && $mime === 'image/gif')) {
         $alt = htmlspecialchars($message['caption'] ?? '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         return "<img src=\"$src\" alt=\"$alt\">";
     }
