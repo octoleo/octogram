@@ -1,8 +1,8 @@
 # OctoGram
 
-Give a PHP script or JavaScript service read-only access to one Telegram feed, or authorize an application to publish to specific chats. OctoGram runs a Telegram **user account** through [TDLib](https://core.telegram.org/tdlib) and exposes a Rust/Axum REST API. No bot token is required. This is an independent client that uses the Telegram API.
+Give a PHP script or JavaScript service read-only access to one Telegram feed, or authorize an application to publish to specific chats. OctoGram runs a Telegram **user account** through [TDLib](https://core.telegram.org/tdlib) and exposes a Rust/Axum REST API. No bot token is required for the user account. A separate, optional bot can publish callback keyboards. This is an independent client that uses the Telegram API.
 
-[Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
+[Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [Webhooks](docs/webhooks.md) · [Publishing](docs/publishing.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
 
 ## 1. Install
 
@@ -76,6 +76,15 @@ Use the returned `next_before` as `before` to fetch the next page. To restrict t
 Run `octogram token list` to see grant IDs and `octogram token revoke 1` to revoke grant 1. Each secret is printed only at creation. Store long-lived tokens in a server-side secret store.
 
 **Use an identity provider.** Follow the [OIDC setup](docs/oidc.md) to use signed OAuth access tokens, CLI device login and per-subject chat grants. Set `OCTOGRAM_OIDC_ONLY=true` on the service to reject all local tokens. Both modes require explicit permissions. Local tokens work without configuring a provider.
+
+## Choose the integration
+
+- **Read only.** Use `--chat` once or repeat it. Grant `messages:read` for history and individual posts. Add `media:read` only when the consumer needs the files.
+- **Account-wide access.** Explicit `--all-chats` includes future cloud chats. Permissions still apply independently. `--all-scopes` grants every current API permission, including destructive operations. See the [grant examples and limits](docs/permissions.md).
+- **Avoid polling.** Use the existing SSE stream or [configure one or more HTTPS receivers per chat](docs/webhooks.md). Each receiver can get just event IDs or a normalized message, with its own bearer credential or signature.
+- **Publish.** Use [typed messages, buttons, file uploads and albums](docs/publishing.md) or grant separate bot access for callback actions.
+
+These features describe the code in this checkout. The versioned 0.2.1 downloads above predate the new options. Use `cargo install --path . --locked` with the [pinned TDLib](docs/tdlib.md) to run this checkout.
 
 ## What the API covers
 

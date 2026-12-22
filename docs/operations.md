@@ -50,6 +50,13 @@ Shell commands need the same variables exported separately. Do not add
 | `OCTOGRAM_OIDC_ISSUER`, `OCTOGRAM_OIDC_AUDIENCE` | Configure both to accept provider-issued access tokens. |
 | `OCTOGRAM_OIDC_CLIENT_ID` | Public device client for the [OIDC CLI](oidc.md). |
 | `OCTOGRAM_OIDC_ONLY` | Set to `true` to reject local bearer tokens. Requires issuer and audience. |
+| `OCTOGRAM_TRUSTED_PROXY` | Optional exact last-hop proxy IP. Only enable when it overwrites `X-Real-IP`. See [request limits](permissions.md#request-limits). |
+| `OCTOGRAM_BOT_TOKEN` | Optional [bot sender](publishing.md#publish-callback-buttons-as-a-bot). Keep this secret separate from client grants. |
+
+[Webhook subscriptions](webhooks.md) are managed through the operator CLI.
+Protect the private webhook configuration and pending delivery database.
+Monitor delivery failures, backlog, drops and service logs separately from
+the Telegram session readiness probe.
 
 ## Protect the account
 
