@@ -21,6 +21,11 @@ retry() {
     return 1
 }
 
+# Keep digest output from the successful attempt only.
+pull_image() {
+    docker "$@" 2>&1 | tee "$work/pull"
+}
+
 file="octogram_${VERSION}_linux_amd64.docker.tar.gz"
 test "$(retry gh api "repos/$GH_REPO/commits/tags/v$VERSION" --jq .sha)" = "$GITHUB_SHA"
 retry gh release download "v$VERSION" --pattern "$file" --dir "$work" --clobber
@@ -45,7 +50,7 @@ for tag in "$VERSION" "v$VERSION" latest; do
     fi
     ref="$image:$tag"
     retry docker push "$ref"
-    retry docker pull "$ref" 2>&1 | tee "$work/pull"
+    retry pull_image pull "$ref"
     test "$(docker image inspect --format '{{.Id}}' "$ref")" = "$id"
     remote=$(awk '$1 == "Digest:" {print $2}' "$work/pull" | tail -1)
     [[ $remote =~ ^sha256:[a-f0-9]{64}$ && $remote == "${digest:-$remote}" ]] ||
@@ -54,8 +59,8 @@ for tag in "$VERSION" "v$VERSION" latest; do
     echo "Verified $ref at $digest" | tee -a "$GITHUB_STEP_SUMMARY"
 done
 docker run --rm --pull never --network none "$image:$VERSION" doctor
-if retry docker --config "$work/anonymous" pull "$image:$VERSION" 2>&1 | tee "$work/anonymous-pull"; then
-    test "$(awk '$1 == "Digest:" {print $2}' "$work/anonymous-pull" | tail -1)" = "$digest"
+if retry pull_image --config "$work/anonymous" pull "$image:$VERSION"; then
+    test "$(awk '$1 == "Digest:" {print $2}' "$work/pull" | tail -1)" = "$digest"
     echo "Verified anonymous GHCR pull." | tee -a "$GITHUB_STEP_SUMMARY"
 else
     echo "::warning::Anonymous pull failed. Check GHCR package visibility. The GitHub release also contains the image."
