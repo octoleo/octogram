@@ -76,8 +76,9 @@ In message mode, new and edited events also include `message`, the same
 object returned by `GET /v1/chats/{id}/messages/{mid}`. Protected content
 stays redacted. Media URLs are relative and require a separately authorized
 client. Edits use the latest readable version. If the message became
-unavailable or enrichment timed out, `message_unavailable:true` replaces
-the object. Deleted events contain IDs only. A `resync` event with an
+unavailable, enrichment timed out or the body exceeded 256 KiB,
+`message_unavailable:true` replaces the object. Use the IDs to fetch the
+message directly. Deleted events contain IDs only. A `resync` event with an
 empty ID array signals a gap in the live stream, including recovery after
 OctoGram could not open a chat. Reconcile against history.
 

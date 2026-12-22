@@ -220,6 +220,29 @@ fn nonempty(s: &str) -> Option<&str> {
 }
 
 pub async fn normalize(t: &dyn Telegram, raw: &Value) -> Result<Value, Error> {
+    // TDLib may deliver only the first blocks of a rich message. Expand it
+    // for single-message reads and full webhooks, never for protected data.
+    let mut complete;
+    let raw = if !restricted(raw)
+        && raw["content"]["@type"] == "messageRichMessage"
+        && raw["content"]["message"]["is_full"] == false
+    {
+        let chat = raw["chat_id"].as_i64().ok_or(Error::Upstream)?;
+        let mid = positive_id(&raw["id"])?;
+        let rich = call(
+            t,
+            json!({"@type":"getFullRichMessage","chat_id":chat,"message_id":mid}),
+        )
+        .await?;
+        if rich["@type"] != "richMessage" || rich["is_full"] != true || !rich["blocks"].is_array() {
+            return Err(Error::Upstream);
+        }
+        complete = raw.clone();
+        complete["content"]["message"] = rich;
+        &complete
+    } else {
+        raw
+    };
     let sender = match sender_key(raw) {
         Some(key) => Some(profile(t, key).await),
         None => None,
