@@ -39,7 +39,7 @@ impl Telegram for Mock {
                 json!({"id":req["message_id"],"chat_id":chat,"can_be_saved":req["message_id"]!=19,"content":{"@type":"messageAudio","audio":{"audio":{"id":32}}}})
             }
             "getMessageProperties" => {
-                json!({"can_be_replied":true,"can_be_deleted_for_all_users":true,"can_be_edited":true})
+                json!({"can_be_replied":true,"can_be_copied":true,"can_be_forwarded":true,"can_be_deleted_for_all_users":true,"can_be_edited":true})
             }
             "downloadFile" => {
                 let path = if req["file_id"] == 33 {
@@ -49,6 +49,10 @@ impl Telegram for Mock {
                 };
                 json!({"id":req["file_id"],"local":{"is_downloading_completed":true,"path":path}})
             }
+            "sendMessageAlbum" => json!({"@type":"messages","messages":[
+                {"@type":"message","id":28,"chat_id":chat},
+                {"@type":"message","id":29,"chat_id":chat}
+            ]}),
             "sendMessage" | "editMessageText" => json!({"@type":"message","id":27,"chat_id":chat}),
             "openChat" | "closeChat" | "deleteMessages" | "setChatTitle" | "banChatMember" => {
                 json!({"@type":"ok"})
@@ -176,6 +180,45 @@ async fn lists_only_granted_chats_and_honors_external_revocation() {
     f.revoke();
     assert_eq!(f.send("GET", "/-7/messages", "").await.status(), 401);
     assert_eq!(f.mock.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn rejections_across_routes_are_throttled_before_authorization() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let f = Fixture::new("messages:read");
+    let request = |ip: &str, i: usize| {
+        let (uri, expected) = match i % 3 {
+            0 => ("/v1/chats/-7/messages/18/stream?ticket=invalid", 401),
+            1 => ("/v1/chats/-8/messages", 403),
+            _ => ("/v1/chats/-7/messages", 401),
+        };
+        let mut req = Request::get(uri)
+            .header("x-forwarded-for", format!("192.0.2.{i}"))
+            .extension(ConnectInfo(SocketAddr::new(
+                ip.parse().unwrap(),
+                3000 + i as u16,
+            )));
+        if expected == 403 {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {}", f.token));
+        }
+        (req.body(Body::empty()).unwrap(), expected)
+    };
+    for i in 0..48 {
+        let (req, expected) = request("192.0.2.1", i);
+        let res = f.app.clone().oneshot(req).await.unwrap();
+        if res.status() == 429 {
+            assert_eq!(res.headers()[header::RETRY_AFTER], "1");
+            assert_eq!(body(res).await["error"]["code"], "rate_limited");
+            let (other, _) = request("192.0.2.2", 0);
+            assert_eq!(f.app.clone().oneshot(other).await.unwrap().status(), 401);
+            assert!(f.mock.calls.lock().unwrap().is_empty());
+            return;
+        }
+        assert_eq!(res.status(), expected);
+    }
+    panic!("authorization failures did not trigger throttling");
 }
 
 #[tokio::test]
@@ -321,4 +364,109 @@ async fn event_stream_filters_unrelated_chats_and_rechecks_access() {
             json!({"@type":"closeChat","chat_id":-7}),
         ]
     );
+}
+
+#[tokio::test]
+async fn forwarding_checks_source_destination_and_protection_before_send() {
+    let limited = Fixture::new("messages:read,messages:send,media:read,media:send");
+    let request = r#"{"from_chat_id":"-7","message_id":"18"}"#;
+    assert_eq!(
+        limited.send("POST", "/-7/forwards", request).await.status(),
+        403
+    );
+    assert!(limited.mock.calls.lock().unwrap().is_empty());
+    let f = Fixture::new("messages:read,messages:send,media:read,media:send,messages:forward");
+    assert_eq!(f.send("POST", "/-8/forwards", request).await.status(), 403);
+    assert_eq!(
+        f.send("POST", "/-7/forwards", &request.replace("-7", "-8"))
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        f.send(
+            "POST",
+            "/-7/forwards",
+            r#"{"from_chat_id":"-8","story_id":"1"}"#
+        )
+        .await
+        .status(),
+        403
+    );
+    assert!(f.mock.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        f.send("POST", "/-7/forwards", &request.replace("18", "19"))
+            .await
+            .status(),
+        403
+    );
+    assert!(f
+        .mock
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|call| call["@type"] != "sendMessage"));
+    assert_eq!(f.send("POST", "/-7/forwards", request).await.status(), 201);
+    let calls = f.mock.calls.lock().unwrap();
+    let content = &calls.last().unwrap()["input_message_content"];
+    assert_eq!(content["@type"], "inputMessageForwarded");
+    assert_eq!(content["from_chat_id"], -7);
+    assert_eq!(content["message_id"], 18);
+}
+
+#[tokio::test]
+async fn bot_is_disabled_by_default_and_never_an_implicit_fallback() {
+    let msg = r#"{"method":"sendMessage","params":{"text":"Review","reply_markup":{"inline_keyboard":[[{"text":"OK","callback_data":"ok"}]]}}}"#;
+    let f = Fixture::new("messages:send");
+    assert_eq!(f.send("POST", "/-7/bot-messages", msg).await.status(), 403);
+    let bot = Fixture::new("messages:send,bots:send");
+    assert_eq!(
+        bot.send("POST", "/-8/bot-messages", msg).await.status(),
+        403
+    );
+    assert_eq!(
+        bot.send("POST", "/-7/bot-messages", msg).await.status(),
+        503
+    );
+    assert!(bot.mock.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn album_route_matches_file_order_authorizes_and_cleans_up() {
+    let form = concat!(
+        "--test\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n",
+        r#"{"items":[{"kind":"document","caption":"First"},{"kind":"document"}]}"#,
+        "\r\n--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\n\r\nA",
+        "\r\n--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\n\r\nB",
+        "\r\n--test--\r\n"
+    );
+    for scope in ["messages:send", "media:send"] {
+        let denied = Fixture::new(scope);
+        assert_eq!(denied.send("POST", "/-7/albums", form).await.status(), 403);
+        assert!(denied.mock.calls.lock().unwrap().is_empty());
+    }
+    let f = Fixture::new("messages:send,media:send");
+    assert_eq!(f.send("POST", "/-8/albums", form).await.status(), 403);
+    assert_eq!(
+        f.send("POST", "/-7/albums", &form.replacen("document", "audio", 1))
+            .await
+            .status(),
+        400
+    );
+    let res = f.send("POST", "/-7/albums", form).await;
+    assert_eq!(res.status(), 201);
+    assert_eq!(body(res).await, json!({"chat_id":"-7","ids":["28","29"]}));
+    let calls = f.mock.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let items = &calls[0]["input_message_contents"];
+    assert_eq!(items[0]["caption"]["text"], "First");
+    assert_ne!(
+        items[0]["document"]["document"]["path"],
+        items[1]["document"]["document"]["path"]
+    );
+    for item in items.as_array().unwrap() {
+        let path = item["document"]["document"]["path"].as_str().unwrap();
+        assert!(!std::path::Path::new(path).exists());
+    }
 }

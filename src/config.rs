@@ -35,7 +35,7 @@ pub fn private_dir(dir: Option<PathBuf>) -> Result<PathBuf> {
     Ok(path.canonicalize()?)
 }
 
-fn read_private(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_private(path: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),

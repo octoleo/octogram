@@ -1,7 +1,7 @@
 //! The only source of chat authority is a local grant. Provider claims can
 //! narrow its permissions and lifetime, but can never expand them.
 use crate::{
-    access::{Grant, Store},
+    access::{valid_chat, Chats, Grant, Store},
     oidc::Oidc,
     Error,
 };
@@ -33,7 +33,7 @@ pub(crate) async fn authenticate(
 ) -> Result<Grant, Error> {
     let store = store.clone();
     if token.starts_with("og_") {
-        if oidc_only {
+        if oidc_only || token.len() != 46 {
             return Err(Error::Unauthorized);
         }
         let token = token.to_owned();
@@ -61,7 +61,10 @@ pub(crate) async fn authenticate(
 
 impl Grant {
     pub fn require(&self, id: i64, scopes: &[&str]) -> Result<(), Error> {
-        if !self.chats.contains(&id) || !self.has(scopes) {
+        if !valid_chat(id)
+            || matches!(&self.chats, Chats::Selected(ids) if !ids.contains(&id))
+            || !self.has(scopes)
+        {
             return Err(Error::Forbidden);
         }
         Ok(())

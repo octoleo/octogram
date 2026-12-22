@@ -28,6 +28,8 @@ services:
       - OCTOGRAM_OIDC_ISSUER
       - OCTOGRAM_OIDC_AUDIENCE
       - OCTOGRAM_OIDC_CLIENT_ID
+      - OCTOGRAM_BOT_TOKEN
+      - OCTOGRAM_TRUSTED_PROXY
 
 volumes:
   octogram-data:

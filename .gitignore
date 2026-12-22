@@ -9,3 +9,5 @@
 /dist/
 **/credentials.json
 **/access.sqlite3*
+
+**/webhooks.json

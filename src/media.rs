@@ -106,11 +106,32 @@ fn multipart_error(err: axum::extract::multipart::MultipartError) -> Error {
 }
 
 pub async fn upload(
+    app: Service,
+    grant: Access,
+    path: Path<i64>,
+    headers: HeaderMap,
+    form: Multipart,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    publish_files(app, grant, path, headers, form, false).await
+}
+
+pub async fn album(
+    app: Service,
+    grant: Access,
+    path: Path<i64>,
+    headers: HeaderMap,
+    form: Multipart,
+) -> Result<(StatusCode, Json<Value>), Error> {
+    publish_files(app, grant, path, headers, form, true).await
+}
+
+async fn publish_files(
     State(app): Service,
     Extension(grant): Access,
     Path(id): Path<i64>,
     headers: HeaderMap,
     mut form: Multipart,
+    album: bool,
 ) -> Result<(StatusCode, Json<Value>), Error> {
     let scopes = ["messages:send", "media:send"];
     grant.require(id, &scopes)?;
@@ -119,13 +140,13 @@ pub async fn upload(
         .prefix("upload-")
         .tempdir_in(&app.root)
         .map_err(|_| Error::Unavailable)?;
-    let mut path = None;
-    let mut kind = None;
-    let mut caption = None;
-    let mut reply = None;
+    let mut paths = Vec::new();
+    let mut total = 0;
+    let max_files = if album { 10 } else { 1 };
+    let mut upload = write::Upload::default();
     while let Some(mut field) = form.next_field().await.map_err(multipart_error)? {
         match field.name() {
-            Some("file") if path.is_none() => {
+            Some("file") if paths.len() < max_files => {
                 let name = field.file_name().unwrap_or("attachment.bin");
                 if name.is_empty()
                     || name.len() > 200
@@ -135,14 +156,20 @@ pub async fn upload(
                 {
                     return Err(Error::Invalid);
                 }
-                let out = tmp.path().join(name);
+                // Preserve the original filename even for duplicate names in an album.
+                let folder = tmp.path().join(paths.len().to_string());
+                fs::create_dir(&folder)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                let out = folder.join(name);
                 let mut dest = fs::File::create_new(&out)
                     .await
                     .map_err(|_| Error::Unavailable)?;
                 let mut size = 0;
                 while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
                     size += chunk.len();
-                    if size > MAX_UPLOAD {
+                    total += chunk.len();
+                    if total > MAX_UPLOAD {
                         return Err(Error::TooLarge);
                     }
                     dest.write_all(&chunk)
@@ -153,25 +180,33 @@ pub async fn upload(
                     return Err(Error::Invalid);
                 }
                 dest.flush().await.map_err(|_| Error::Unavailable)?;
-                path = Some(out);
+                paths.push(out);
             }
-            Some("kind" | "caption" | "reply_to") => {
+            Some("kind" | "caption" | "reply_to" | "topic_id" | "options") => {
                 let key = field.name().unwrap_or_default().to_owned();
+                let limit = if album && key == "options" {
+                    48 * 1024
+                } else {
+                    4096
+                };
                 let mut bytes = Vec::new();
                 while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
-                    if bytes.len() + chunk.len() > 4096 {
+                    if bytes.len() + chunk.len() > limit {
                         return Err(Error::Invalid);
                     }
                     bytes.extend_from_slice(&chunk);
                 }
                 let value = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
-                match key.as_str() {
-                    "kind" if kind.is_none() => kind = Some(value),
-                    "caption" if caption.is_none() => caption = Some(value),
-                    "reply_to" if reply.is_none() => {
-                        reply = Some(value.parse().map_err(|_| Error::Invalid)?)
-                    }
+                let slot = match key.as_str() {
+                    "kind" if !album => &mut upload.kind,
+                    "caption" if !album => &mut upload.caption,
+                    "reply_to" => &mut upload.reply_to,
+                    "topic_id" => &mut upload.topic_id,
+                    "options" => &mut upload.options,
                     _ => return Err(Error::Invalid),
+                };
+                if slot.replace(value).is_some() {
+                    return Err(Error::Invalid);
                 }
             }
             _ => return Err(Error::Invalid),
@@ -180,14 +215,16 @@ pub async fn upload(
     app.verify(auth::bearer(&headers)?)
         .await?
         .require(id, &scopes)?;
-    let response = write::upload(
-        app.td.as_ref(),
-        id,
-        &path.ok_or(Error::Invalid)?,
-        kind.as_deref().unwrap_or("document"),
-        caption.as_deref().unwrap_or_default(),
-        reply,
-    )
-    .await?;
+    let response = if album {
+        write::album(app.td.as_ref(), id, &paths, upload).await?
+    } else {
+        write::upload(
+            app.td.as_ref(),
+            id,
+            paths.first().ok_or(Error::Invalid)?,
+            upload,
+        )
+        .await?
+    };
     Ok((StatusCode::CREATED, Json(response)))
 }

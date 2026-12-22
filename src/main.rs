@@ -2,6 +2,7 @@
 mod access;
 mod api;
 mod auth;
+mod bot;
 mod config;
 mod error;
 mod events;
@@ -10,6 +11,7 @@ mod oidc;
 mod read;
 mod sponsor;
 mod td;
+mod webhooks;
 mod write;
 
 use anyhow::{ensure, Context, Result};
@@ -55,6 +57,11 @@ enum Command {
     Token {
         #[command(subcommand)]
         command: access::TokenCommand,
+    },
+    /// Manage outbound chat notifications without opening Telegram.
+    Webhook {
+        #[command(subcommand)]
+        command: webhooks::Command,
     },
     /// Obtain a short-lived bearer token via the provider's OAuth device flow.
     OidcLogin {
@@ -109,6 +116,9 @@ async fn main() -> Result<()> {
     if let Command::Token { command } = cli.command {
         return access::Store::open(&root)?.run(command);
     }
+    if let Command::Webhook { command } = cli.command {
+        return webhooks::manage(&root, command);
+    }
     let credentials = config::credentials(&root, matches!(cli.command, Command::Setup))?;
     let interactive = matches!(cli.command, Command::Setup | Command::Login);
     let td = Arc::new(td::Td::connect(&root, credentials, interactive).await?);
@@ -141,8 +151,12 @@ async fn run_connected(
         Command::Chats { limit } => list_chats(td.as_ref(), limit).await?,
         Command::Serve { listen, oidc_only } => {
             let store = access::Store::open(&root)?;
-            let app = api::App::new(td.clone(), store, provider, oidc_only, root);
-            serve(td, api::router(app), listen).await?;
+            let app = api::App::configured(td.clone(), store, provider, oidc_only, root.clone())?;
+            let hooks = webhooks::Monitor::start(&root, td.clone()).await?;
+            tokio::select! {
+                result = serve(td, api::router(app), listen) => result?,
+                result = hooks.run() => result?,
+            }
         }
         _ => unreachable!("only Telegram commands start TDLib"),
     }
@@ -174,7 +188,7 @@ async fn serve(td: Arc<td::Td>, app: axum::Router, listen: SocketAddr) -> Result
     // Allow short operations to finish without letting an open SSE stream
     // postpone the native database flush indefinitely.
     tokio::select! {
-        result = axum::serve(listener,app).with_graceful_shutdown(shutdown) => result?,
+        result = axum::serve(listener,app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown) => result?,
         _ = async {
             let _ = draining.await;
             sleep(Duration::from_secs(10)).await;

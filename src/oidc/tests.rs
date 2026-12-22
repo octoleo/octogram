@@ -220,7 +220,7 @@ async fn effective_permissions_are_the_intersection_of_token_and_local_grant() -
         .await
         .ok()
         .context("grant rejected")?;
-    assert_eq!(grant.chats, [-100123]);
+    assert_eq!(grant.chats, crate::access::Chats::Selected(vec![-100123]));
     assert_eq!(grant.scopes, ["messages:read"]);
     assert_eq!(grant.expires, payload["exp"].as_u64().unwrap());
     assert!(grant.require(-100123, &["messages:read"]).is_ok());
@@ -238,6 +238,36 @@ async fn effective_permissions_are_the_intersection_of_token_and_local_grant() -
         authenticate(&store, Some(&oidc), &local, true).await,
         Err(crate::Error::Unauthorized)
     ));
+    // Even the broadest local policy must honor the bearer scope and expiry.
+    use clap::Parser;
+    let cli = crate::Cli::try_parse_from([
+        "octogram",
+        "token",
+        "grant-oidc",
+        "--issuer",
+        ISSUER,
+        "--sub",
+        "alice",
+        "--name",
+        "feed",
+        "--all-chats",
+        "--all-scopes",
+        "--expires",
+        "1h",
+    ])?;
+    let crate::Command::Token { command } = cli.command else {
+        unreachable!()
+    };
+    store.run(command)?;
+    let all = authenticate(&store, Some(&oidc), &token, true)
+        .await
+        .ok()
+        .context("all-chat grant rejected")?;
+    assert_eq!(all.expires, grant.expires);
+    assert!(all.require(-100456, &["messages:read"]).is_ok());
+    assert!(all.require(123, &["media:read"]).is_ok());
+    assert!(all.require(-100456, &["messages:send"]).is_err());
+    assert!(store.active(grant.id).await.is_err());
     store.run(TokenCommand::RevokeOidc {
         issuer: ISSUER.into(),
         sub: "alice".into(),

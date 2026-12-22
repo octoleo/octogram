@@ -20,6 +20,7 @@ project=${project,,}
 export OCTOGRAM_IMAGE="$image" OCTOGRAM_PORT=0
 unset OCTOGRAM_OIDC_ISSUER OCTOGRAM_OIDC_AUDIENCE OCTOGRAM_OIDC_ONLY OCTOGRAM_OIDC_CLIENT_ID
 unset OCTOGRAM_STATE_DIR OCTOGRAM_LISTEN
+unset OCTOGRAM_TRUSTED_PROXY OCTOGRAM_BOT_TOKEN
 unset TELEGRAM_API_ID TELEGRAM_API_HASH OCTOGRAM_DB_KEY OCTOGRAM_TDLIB
 compose=(docker compose -p "$project" --env-file "$work/empty.env" -f compose.yaml -f "$work/fixture.yaml")
 cleanup() {
