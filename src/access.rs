@@ -23,6 +23,7 @@ const SCOPES: &[&str] = &[
     "messages:edit",
     "messages:delete",
     "media:read",
+    "media:sign",
     "media:send",
     "events:read",
     "members:manage",
@@ -97,6 +98,9 @@ impl Policy {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Grant {
+    /// Internal handle for rechecking short-lived media links. Never a credential.
+    #[serde(skip)]
+    pub id: i64,
     pub chats: Vec<i64>,
     pub scopes: Vec<String>,
     pub expires: u64,
@@ -105,6 +109,7 @@ pub struct Grant {
 impl Grant {
     fn read(row: &Row<'_>) -> Result<Self> {
         Ok(Self {
+            id: row.get("id")?,
             chats: serde_json::from_str(&row.get::<_, String>("chats")?)?,
             scopes: serde_json::from_str(&row.get::<_, String>("scopes")?)?,
             expires: row.get("expires")?,
@@ -213,6 +218,7 @@ impl Store {
                     );
                 }
                 let grant = Grant {
+                    id: 0,
                     expires: policy.deadline()?,
                     chats: policy.chats,
                     scopes: policy.scopes,
@@ -232,6 +238,7 @@ impl Store {
         expires: u64,
     ) -> Result<String> {
         let grant = Grant {
+            id: 0,
             chats,
             scopes,
             expires,
@@ -254,12 +261,13 @@ impl Store {
         ensure!(!name.trim().is_empty(), "grant name cannot be empty");
         grant.validate()?;
         let (issuer, sub) = subject.unzip();
-        // Local tokens have NULL issuer and sub. SQLite keeps each one distinct.
+        // An OIDC replacement gets the fresh insert ID, even for identical
+        // permissions. Re-granting a subject cannot resurrect an old link.
         self.db()?.execute(
             "INSERT INTO grants (name, digest, issuer, sub, chats, scopes, expires)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (issuer, sub) DO UPDATE SET
-                name=excluded.name, chats=excluded.chats, scopes=excluded.scopes,
+                id=excluded.id, name=excluded.name, chats=excluded.chats, scopes=excluded.scopes,
                 expires=excluded.expires, revoked_at=NULL",
             params![
                 name,
@@ -295,12 +303,30 @@ impl Store {
         let (issuer, sub) = subject.unzip();
         let db = self.db()?;
         let mut stmt = db.prepare_cached(
-            "SELECT chats, scopes, expires FROM grants
+            "SELECT id, chats, scopes, expires FROM grants
              WHERE (digest=?1 OR (issuer=?2 AND sub=?3))
              AND revoked_at IS NULL AND expires>unixepoch()",
         )?;
         let mut rows = stmt.query(params![digest, issuer, sub])?;
         rows.next()?.map(Grant::read).transpose()
+    }
+
+    /// Only called with an ID from an authenticated request or verified ticket.
+    pub(crate) async fn active(&self, id: i64) -> Result<Grant, crate::Error> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<Option<Grant>> {
+            let db = store.db()?;
+            let mut stmt = db.prepare_cached(
+                "SELECT id, chats, scopes, expires FROM grants
+                 WHERE id=?1 AND revoked_at IS NULL AND expires>unixepoch()",
+            )?;
+            let mut rows = stmt.query([id])?;
+            rows.next()?.map(Grant::read).transpose()
+        })
+        .await
+        .map_err(|_| crate::Error::Unavailable)?
+        .map_err(|_| crate::Error::Unavailable)?
+        .ok_or(crate::Error::Unauthorized)
     }
 
     fn revoke(&self, id: Option<i64>, subject: Option<(&str, &str)>) -> Result<()> {
@@ -379,8 +405,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn issuer_and_subject_are_both_required_and_grants_replace_permissions() -> Result<()> {
+    #[tokio::test]
+    async fn issuer_and_subject_are_both_required_and_grants_replace_permissions() -> Result<()> {
         let dir = tempdir()?;
         let store = Store::open(dir.path())?;
         let issuer = "https://login.example.test";
@@ -411,7 +437,12 @@ mod tests {
         let user = store.oidc(issuer, "app")?.unwrap();
         assert_eq!(user.chats, [-100123, 42]);
         assert_eq!(user.scopes, ["messages:read", "media:read"]);
+        assert_eq!(store.active(user.id).await.unwrap().chats, user.chats);
         grant(issuer, "messages:read")?;
+        assert_eq!(
+            store.active(user.id).await.unwrap_err(),
+            crate::Error::Unauthorized
+        );
         assert_eq!(
             store.oidc(issuer, "app")?.unwrap().scopes,
             ["messages:read"]

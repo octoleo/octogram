@@ -6,6 +6,10 @@ use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+mod rendition;
+use rendition::Attachment;
+pub(crate) use rendition::{attachment_id, largest_photo, rendition, Rendition};
+
 pub async fn chat(t: &dyn Telegram, id: i64) -> Result<Value, Error> {
     let raw = call(t, json!({"@type":"getChat","chat_id":id})).await?;
     if raw["id"].as_i64() != Some(id) {
@@ -231,13 +235,13 @@ fn project(raw: &Value, sender: Option<&Value>) -> Result<Value, Error> {
     } else {
         &raw["content"]
     };
-    let media = media_parts(content);
+    let media = Attachment::parse(content);
     let kind = if protected {
         "restricted"
     } else if content["@type"] == "messageText" {
         "text"
     } else {
-        media.map_or("other", |(kind, _, _)| kind)
+        media.as_ref().map_or("other", |item| item.kind)
     };
     let reply = &raw["reply_to"];
     let topic_id = if !protected && raw["topic_id"]["@type"] == "messageTopicForum" {
@@ -265,57 +269,14 @@ fn project(raw: &Value, sender: Option<&Value>) -> Result<Value, Error> {
         "sender":sender, "topic_id":topic_id,
         "author_signature":raw["author_signature"].as_str().filter(|s| !s.is_empty() && !protected),
         "text":content["text"]["text"].as_str(), "caption":content["caption"]["text"].as_str(),
-        "media":media.map(|(_, item, file)| json!({
-            "size":file["size"].as_i64(), "file_name":item["file_name"].as_str(),
-            "mime_type":item["mime_type"].as_str(), "duration":item["duration"].as_i64(),
-            "height":item["height"].as_i64(), "width":item["width"].as_i64(),
-            "title":item["title"].as_str(), "performer":item["performer"].as_str()
-        }))
+        "media":media.map(|item| item.metadata(chat_id, id))
     }))
-}
-
-// Metadata and the actual download always refer to the same rendition.
-fn media_parts(content: &Value) -> Option<(&'static str, &Value, &Value)> {
-    let (kind, container, field) = match content["@type"].as_str()? {
-        "messageAudio" => ("audio", "audio", "audio"),
-        "messageDocument" => ("document", "document", "document"),
-        "messageVideo" => ("video", "video", "video"),
-        "messageVoiceNote" => ("voice", "voice_note", "voice"),
-        "messageVideoNote" => ("video_note", "video_note", "video"),
-        "messageAnimation" => ("animation", "animation", "animation"),
-        "messagePhoto" => {
-            let best = largest_photo(&content["photo"])?;
-            return Some(("photo", best, &best["photo"]));
-        }
-        _ => return None,
-    };
-    let item = &content[container];
-    Some((kind, item, &item[field]))
-}
-
-pub(crate) fn largest_photo(photo: &Value) -> Option<&Value> {
-    photo["sizes"].as_array()?.iter().max_by_key(|v| {
-        v["width"]
-            .as_u64()
-            .unwrap_or(0)
-            .saturating_mul(v["height"].as_u64().unwrap_or(0))
-    })
-}
-
-pub fn media_file(raw: &Value) -> Option<i64> {
-    if restricted(raw) {
-        return None;
-    }
-    attachment_id(&raw["content"])
-}
-
-pub(crate) fn attachment_id(content: &Value) -> Option<i64> {
-    media_parts(content)?.2["id"].as_i64().filter(|id| *id > 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::MediaKind::{Download, Stream, Thumbnail};
     use std::{collections::VecDeque, sync::Mutex};
 
     struct Fixture {
@@ -473,20 +434,35 @@ mod tests {
     }
 
     #[test]
-    fn downloadable_media_has_no_path_or_file_id_in_the_api() {
+    fn audio_links_have_no_telegram_file_ids_or_local_paths() {
         let mut raw = sample(42);
         raw["content"] = json!({
             "@type":"messageAudio","caption":{"text":"A recording"},
-            "audio":{"title":"Live","file_name":"recording.mp3","audio":{
-                "id":98765,"size":999,"local":{"path":"/hidden"},"remote":{"id":"hidden"}
-            }}
+            "audio":{
+                "title":"Live","file_name":"recording.mp3","mime_type":"audio/mpeg",
+                "audio":{"id":98765,"size":999,"local":{"path":"/hidden"},
+                    "remote":{"id":"hidden","unique_id":"hidden-key"}},
+                "album_cover_thumbnail":{"format":{"@type":"thumbnailFormatJpeg"},
+                    "file":{"id":87654,"size":100,"remote":{"unique_id":"hidden-cover"}}}
+            }
         });
-        assert_eq!(media_file(&raw), Some(98765));
+        let file = rendition(&raw, Download).unwrap();
+        assert_eq!(file.file_id, 98765);
+        assert_eq!(file.unique_id.as_deref(), Some("hidden-key"));
+        assert_eq!(file.mime.as_deref(), Some("audio/mpeg"));
+        let cover = rendition(&raw, Thumbnail).unwrap();
+        assert_eq!(cover.size, Some(100));
+        assert_eq!(cover.unique_id.as_deref(), Some("hidden-cover"));
         let public = project(&raw, None).unwrap();
-        assert_eq!(public["media"]["title"], "Live");
+        let media = &public["media"];
+        assert_eq!(media["title"], "Live");
+        assert_eq!(media["download_url"], "/v1/chats/-7/messages/42/media");
+        assert_eq!(media["stream_url"], "/v1/chats/-7/messages/42/stream");
+        assert_eq!(media["thumbnail_url"], "/v1/chats/-7/messages/42/thumbnail");
         assert_eq!(public["caption"], "A recording");
         assert!(!public.to_string().contains("hidden"));
         assert!(!public.to_string().contains("98765"));
+        assert!(!public.to_string().contains("87654"));
         for flag in ["can_be_saved", "self_destruct_type", "restriction_info"] {
             let mut protected = raw.clone();
             protected[flag] = if flag == "can_be_saved" {
@@ -494,7 +470,9 @@ mod tests {
             } else {
                 json!({})
             };
-            assert_eq!(media_file(&protected), None);
+            for kind in [Download, Stream, Thumbnail] {
+                assert!(rendition(&protected, kind).is_none());
+            }
             let redacted = project(&protected, None).unwrap();
             assert_eq!(redacted["type"], "restricted");
             assert!(redacted["caption"].is_null() && redacted["media"].is_null());
@@ -502,13 +480,96 @@ mod tests {
     }
 
     #[test]
-    fn photo_uses_highest_resolution_independent_of_order() {
+    fn photo_uses_distinct_maximum_and_minimum_sizes_independent_of_order() {
         let mut raw = sample(42);
         raw["content"] = json!({"@type":"messagePhoto","photo":{"sizes":[
             {"width":300,"height":300,"photo":{"id":9}},
-            {"width":30,"height":30,"photo":{"id":5}}
+            {"width":30,"height":30,"photo":{"id":5}},
+            {"width":160,"height":90,"photo":{"id":7}}
         ]}});
-        assert_eq!(media_file(&raw), Some(9));
+        assert_eq!(rendition(&raw, Download).unwrap().file_id, 9);
+        assert_eq!(rendition(&raw, Stream).unwrap().file_id, 9);
+        assert_eq!(rendition(&raw, Thumbnail).unwrap().file_id, 5);
         assert_eq!(project(&raw, None).unwrap()["media"]["width"], 300);
+        raw["content"]["photo"]["sizes"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        assert!(rendition(&raw, Thumbnail).is_none());
+        assert!(project(&raw, None).unwrap()["media"]["thumbnail_url"].is_null());
+    }
+
+    #[test]
+    fn voice_keeps_original_media_without_estimating_size_or_inventing_a_preview() {
+        let mut raw = sample(42);
+        raw["content"] = json!({"@type":"messageVoiceNote","voice_note":{
+            "mime_type":"audio/ogg", "duration":32,
+            "voice":{"id":8,"size":0,"expected_size":1000,"remote":{"unique_id":""}}
+        }});
+        let voice = rendition(&raw, Stream).unwrap();
+        assert_eq!(voice.size, None);
+        assert_eq!(voice.unique_id, None);
+        assert_eq!(voice.mime.as_deref(), Some("audio/ogg"));
+        let media = &project(&raw, None).unwrap()["media"];
+        assert_eq!(media["duration"], 32);
+        assert!(media["stream_url"].is_string());
+        assert_eq!(media.get("thumbnail_url"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn document_preview_is_independent_of_download_and_never_enables_inline_documents() {
+        let mut raw = sample(42);
+        raw["content"] = json!({"@type":"messageDocument","document":{
+            "document":{"id":5},"mime_type":"image/jpeg",
+            "thumbnail":{"format":{"@type":"thumbnailFormatPng"},"file":{"id":6}}
+        }});
+        let media = &project(&raw, None).unwrap()["media"];
+        assert!(media["download_url"].is_string());
+        assert_eq!(media.get("stream_url"), Some(&Value::Null));
+        assert!(media["thumbnail_url"].is_string());
+        assert!(rendition(&raw, Stream).is_none());
+        assert_eq!(rendition(&raw, Download).unwrap().file_id, 5);
+        let preview = rendition(&raw, Thumbnail).unwrap();
+        assert_eq!(preview.file_id, 6);
+        assert_eq!(preview.mime.as_deref(), Some("image/png"));
+        raw["content"]["document"]["thumbnail"]["file"]["id"] = json!(5);
+        assert!(rendition(&raw, Thumbnail).is_none());
+    }
+
+    #[test]
+    fn video_and_animations_use_image_previews_or_cover_photos() {
+        let mut raw = sample(42);
+        for (kind, container, field) in [
+            ("messageVideoNote", "video_note", "video"),
+            ("messageAnimation", "animation", "animation"),
+            ("messageVideo", "video", "video"),
+        ] {
+            raw["content"] = json!({"@type":kind, container:{
+                field:{"id":5},
+                "thumbnail":{"format":{"@type":"thumbnailFormatJpeg"},"file":{"id":6}}
+            }});
+            assert_eq!(rendition(&raw, Stream).unwrap().file_id, 5);
+            assert_eq!(rendition(&raw, Thumbnail).unwrap().file_id, 6);
+            raw["content"][container]["thumbnail"]["format"]["@type"] =
+                json!("thumbnailFormatMpeg4");
+            assert!(rendition(&raw, Thumbnail).is_none());
+        }
+        raw["content"]["cover"] = json!({"sizes":[{"width":80,"height":60,"photo":{"id":7}}]});
+        assert_eq!(rendition(&raw, Thumbnail).unwrap().file_id, 7);
+    }
+
+    #[test]
+    fn external_album_covers_are_selected_by_size_only_when_needed() {
+        let mut raw = sample(42);
+        let cover = |id, width| {
+            json!({"format":{"@type":"thumbnailFormatJpeg"},
+            "file":{"id":id}, "width":width, "height":width})
+        };
+        raw["content"] = json!({"@type":"messageAudio","audio":{
+            "audio":{"id":8}, "external_album_covers":[cover(1,500),cover(2,100)]
+        }});
+        assert_eq!(rendition(&raw, Thumbnail).unwrap().file_id, 2);
+        raw["content"]["audio"]["album_cover_thumbnail"] = cover(3, 300);
+        assert_eq!(rendition(&raw, Thumbnail).unwrap().file_id, 3);
     }
 }

@@ -209,10 +209,129 @@ paths:
       - {$ref: '#/components/parameters/Message'}
     get:
       operationId: downloadMedia
-      summary: Download an attachment
-      description: Requires media:read. Restricted content cannot be downloaded.
+      summary: Download the original attachment
+      description: |
+        Requires media:read or a signed URL for this file. The response is an attachment.
+        Restricted content cannot be retrieved.
+      security:
+        - bearer: []
+        - mediaTicket: []
+      parameters:
+        - {$ref: '#/components/parameters/Range'}
+        - {$ref: '#/components/parameters/IfRange'}
       responses:
-        '200': {$ref: '#/components/responses/Download'}
+        '200': {$ref: '#/components/responses/MediaFile'}
+        '206': {$ref: '#/components/responses/MediaRange'}
+        '416': {$ref: '#/components/responses/RangeError'}
+        default: {$ref: '#/components/responses/Error'}
+    head:
+      operationId: inspectDownload
+      summary: Inspect download headers
+      description: Requires media:read or a signed URL for this file. Ignores Range.
+      security:
+        - bearer: []
+        - mediaTicket: []
+      responses:
+        '200': {$ref: '#/components/responses/MediaHead'}
+        default: {description: Same error status as GET with no response body}
+  /v1/chats/{id}/messages/{mid}/stream:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+      - {$ref: '#/components/parameters/Message'}
+    get:
+      operationId: streamMedia
+      summary: Play a recording or display a photo
+      description: |
+        Requires media:read or a signed URL for this file. Supports audio, voice, video, video notes, animations and photos.
+        Restricted content cannot be retrieved.
+      security:
+        - bearer: []
+        - mediaTicket: []
+      parameters:
+        - {$ref: '#/components/parameters/Range'}
+        - {$ref: '#/components/parameters/IfRange'}
+      responses:
+        '200': {$ref: '#/components/responses/MediaFile'}
+        '206': {$ref: '#/components/responses/MediaRange'}
+        '416': {$ref: '#/components/responses/RangeError'}
+        default: {$ref: '#/components/responses/Error'}
+    head:
+      operationId: inspectStream
+      summary: Inspect stream headers
+      description: Requires media:read or a signed URL for this file. Ignores Range.
+      security:
+        - bearer: []
+        - mediaTicket: []
+      responses:
+        '200': {$ref: '#/components/responses/MediaHead'}
+        default: {description: Same error status as GET with no response body}
+  /v1/chats/{id}/messages/{mid}/thumbnail:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+      - {$ref: '#/components/parameters/Message'}
+    get:
+      operationId: getThumbnail
+      summary: Read a preview image
+      description: |
+        Requires media:read or a signed URL for this file. Returns 404 when
+        there is no smaller photo, cover or static thumbnail.
+        Restricted content cannot be retrieved.
+      security:
+        - bearer: []
+        - mediaTicket: []
+      parameters:
+        - {$ref: '#/components/parameters/Range'}
+        - {$ref: '#/components/parameters/IfRange'}
+      responses:
+        '200': {$ref: '#/components/responses/MediaFile'}
+        '206': {$ref: '#/components/responses/MediaRange'}
+        '416': {$ref: '#/components/responses/RangeError'}
+        default: {$ref: '#/components/responses/Error'}
+    head:
+      operationId: inspectThumbnail
+      summary: Inspect thumbnail headers
+      description: Requires media:read or a signed URL for this file. Ignores Range.
+      security:
+        - bearer: []
+        - mediaTicket: []
+      responses:
+        '200': {$ref: '#/components/responses/MediaHead'}
+        default: {description: Same error status as GET with no response body}
+  /v1/chats/{id}/messages/{mid}/media/sign:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+      - {$ref: '#/components/parameters/Message'}
+    post:
+      operationId: signMedia
+      summary: Issue a temporary URL for one specific file
+      description: |
+        Requires media:read and media:sign. The URL grants GET and HEAD for
+        one chat, message, file and kind. It expires no later than the
+        issuing credential and grant. Revoking or replacing that grant,
+        restarting the service or replacing the file invalidates the URL.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind: {type: string, enum: [download, stream, thumbnail]}
+                expires_in: {type: integer, minimum: 1, maximum: 900, default: 300, description: Seconds}
+            example: {kind: stream, expires_in: 300}
+      responses:
+        '200':
+          description: Temporary URL containing a sensitive ticket. Resolve against the trusted OctoGram origin.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url, expires_at]
+                properties:
+                  url: {type: string, format: uri-reference, pattern: '^/v1/chats/.+\?ticket=.+'}
+                  expires_at: {type: integer, description: Unix seconds}
         default: {$ref: '#/components/responses/Error'}
   /v1/chats/{id}/media:
     parameters:
@@ -349,7 +468,32 @@ components:
         local tokens. The issuer and subject need an active local grant. Only
         scopes shared by the access token and grant are effective. ID tokens
         are rejected. Send exactly one Authorization header.
+    mediaTicket:
+      type: apiKey
+      name: ticket
+      in: query
+      description: Opaque credential from signMedia. Use the returned URL unchanged and omit Authorization.
+  headers:
+    AcceptRanges:
+      required: true
+      schema: {type: string, const: bytes}
+    Disposition:
+      required: true
+      schema: {type: string, enum: [inline, attachment]}
+    Length:
+      required: true
+      schema: {type: integer, minimum: 0}
   parameters:
+    Range:
+      name: Range
+      in: header
+      description: A single byte range. Open-ended ranges and suffixes are accepted. Unknown units are ignored.
+      schema: {type: string, example: 'bytes=0-1023'}
+    IfRange:
+      name: If-Range
+      in: header
+      description: OctoGram supplies no validators. Sending If-Range selects the whole file.
+      schema: {type: string}
     Chat:
       name: id
       in: path
@@ -391,6 +535,66 @@ components:
       content:
         application/octet-stream:
           schema: {type: string, format: binary}
+    MediaHead:
+      description: Full representation headers with no response body
+      headers:
+        Accept-Ranges: {$ref: '#/components/headers/AcceptRanges'}
+        Content-Disposition: {$ref: '#/components/headers/Disposition'}
+        Content-Length: {$ref: '#/components/headers/Length'}
+    MediaFile:
+      description: |
+        Whole file. Downloads use application/octet-stream and attachment.
+        Stream and thumbnail routes use inline for allowed media types and
+        fall back to a binary attachment for unrecognized formats.
+      headers:
+        Accept-Ranges: {$ref: '#/components/headers/AcceptRanges'}
+        Content-Disposition: {$ref: '#/components/headers/Disposition'}
+        Content-Length: {$ref: '#/components/headers/Length'}
+      content:
+        application/octet-stream:
+          schema: {type: string, format: binary}
+        audio/*:
+          schema: {type: string, format: binary}
+        video/*:
+          schema: {type: string, format: binary}
+        image/*:
+          schema: {type: string, format: binary}
+    MediaRange:
+      description: Selected bytes with the same type and disposition as the whole file
+      headers:
+        Accept-Ranges: {$ref: '#/components/headers/AcceptRanges'}
+        Content-Disposition: {$ref: '#/components/headers/Disposition'}
+        Content-Length: {$ref: '#/components/headers/Length'}
+        Content-Range:
+          required: true
+          schema: {type: string, example: 'bytes 0-1023/4096'}
+      content:
+        application/octet-stream:
+          schema: {type: string, format: binary}
+        audio/*:
+          schema: {type: string, format: binary}
+        video/*:
+          schema: {type: string, format: binary}
+        image/*:
+          schema: {type: string, format: binary}
+    RangeError:
+      description: Invalid, multiple or unsatisfiable range
+      headers:
+        Accept-Ranges: {$ref: '#/components/headers/AcceptRanges'}
+        Content-Range:
+          required: true
+          schema: {type: string, example: 'bytes */4096'}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code]
+                properties:
+                  code: {type: string, const: range_not_satisfiable}
     Error:
       description: |
         Invalid request (400 or 422), invalid token (401), forbidden (403),
@@ -467,7 +671,7 @@ components:
         profile_url: {type: [string, 'null'], format: uri}
     Media:
       type: [object, 'null']
-      required: [size, file_name, mime_type, duration, height, width, title, performer]
+      required: [size, file_name, mime_type, duration, height, width, title, performer, download_url, stream_url, thumbnail_url]
       properties:
         size: {type: [integer, 'null'], description: Bytes}
         file_name: {type: [string, 'null']}
@@ -477,6 +681,20 @@ components:
         width: {type: [integer, 'null']}
         title: {type: [string, 'null']}
         performer: {type: [string, 'null']}
+        download_url:
+          $ref: '#/components/schemas/MediaPath'
+          examples: ['/v1/chats/-1001234567890/messages/1048576/media']
+        stream_url:
+          $ref: '#/components/schemas/MediaPath'
+          examples: ['/v1/chats/-1001234567890/messages/1048576/stream']
+        thumbnail_url:
+          $ref: '#/components/schemas/MediaPath'
+          examples: ['/v1/chats/-1001234567890/messages/1048576/thumbnail']
+    MediaPath:
+      type: [string, 'null']
+      format: uri-reference
+      pattern: '^/v1/chats/-?[0-9]+/messages/[0-9]+/(media|stream|thumbnail)$'
+      description: Relative path without credentials. Null if unavailable. Fetch with media:read or call signMedia for a temporary URL.
     Change:
       oneOf:
         - type: object

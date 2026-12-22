@@ -8,7 +8,8 @@ phone number, API hash or login codes.
 | --- | --- |
 | List allowed chats or read the chat title and type | `chats:read` |
 | Read history, search or fetch one message | `messages:read` |
-| Download a file from a message | `media:read` |
+| Download a message attachment, stream it or retrieve a thumbnail | `media:read` |
+| Issue a temporary URL for one of these files | `media:read` and `media:sign` |
 | Send text or reply | `messages:send` |
 | Send a file with an optional caption | `messages:send` and `media:send` |
 | Edit text | `messages:edit` |
@@ -44,6 +45,10 @@ Use `octogram token revoke 1` to revoke grant number 1. To rotate a secret,
 issue its replacement, switch the consumer and then revoke the old grant.
 Revocation affects subsequent requests and live event access. An operation
 already accepted by Telegram cannot be recalled by revoking a grant.
+
+## Allow a backend to issue browser links
+
+Add `media:sign` only for a backend that needs to [issue signed media URLs](media.md). Existing read-only grants can continue to download, play and preview files with an Authorization header. Anyone with a signed link can read that version of the file until the link expires or access is withdrawn. Check the viewer's permissions before issuing or renewing a link.
 
 ## OIDC identities
 

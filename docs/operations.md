@@ -66,7 +66,8 @@ the key and save it securely. Supply the same settings on every service
 start. Using `setup` would persist them locally.
 
 TDLib stores its database under `db/` and can retain downloaded files in
-`files/`. Treat downloaded media, temporary uploads and SQLite grant metadata
+`files/` and preview data in `db/thumbnails/` and `db/temp/`.
+Treat downloaded media, temporary uploads and SQLite grant metadata
 as sensitive plaintext. Protect the volume and its backups. Upload staging
 directories are removed after normal completion or cancellation. Inspect
 leftover `upload-*` directories after a crash with the service stopped.
@@ -84,6 +85,16 @@ a 60-second deadline, file downloads up to 300 seconds and pending sends up
 to another 120 seconds for acknowledgement. Never log bearer headers,
 request bodies, sensitive search terms or media. Store consumer credentials
 on the server. Do not embed a long-lived token in public JavaScript.
+
+For [browser playback](media.md), expose the three message file routes over
+HTTPS and keep the signing endpoint on the backend when possible. Forward
+the query string and the `Range` and `If-Range` headers unchanged. Preserve
+206 and 416 responses and their `Content-Range` headers. Disable proxy
+buffering, compression and shared caching on these routes. Keep query strings
+out of access logs, traces and analytics. For example, log Nginx's `$uri`
+instead of `$request` or `$request_uri`. Treat signed URLs as temporary
+credentials. Service restarts invalidate them, so clients must be able to
+request fresh links.
 
 Use [least privilege](permissions.md). A grant to a service conversation can
 expose login messages or let a script issue commands to another service.

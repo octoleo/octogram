@@ -2,7 +2,7 @@
 //! client-supplied TDLib file ID, server path, URL or forwarded reference.
 use crate::{
     api::{Access, App, Service},
-    auth, call, read, sponsor, write, Error,
+    auth, read, sponsor, write, Error,
 };
 use axum::{
     body::Body,
@@ -11,26 +11,49 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::{fs, io::AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
+mod delivery;
+mod range;
+mod ticket;
+mod transfer;
+pub(crate) use delivery::deliver;
+pub(crate) use ticket::sign;
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MediaKind {
+    Download,
+    Stream,
+    Thumbnail,
+}
+
+impl MediaKind {
+    pub(crate) fn path(self, id: i64, mid: i64) -> String {
+        let suffix = match self {
+            Self::Download => "media",
+            Self::Stream => "stream",
+            Self::Thumbnail => "thumbnail",
+        };
+        format!("/v1/chats/{id}/messages/{mid}/{suffix}")
+    }
+}
+
 pub const MAX_UPLOAD: usize = 50 * 1024 * 1024;
 
-pub async fn download(
-    State(app): Service,
-    Extension(grant): Access,
-    Path((id, mid)): Path<(i64, i64)>,
-    headers: HeaderMap,
-) -> Result<Response, Error> {
-    grant.require(id, &["media:read"])?;
-    let _permit = app.transfers.try_acquire().map_err(|_| Error::Busy)?;
-    let raw = read::raw_message(app.td.as_ref(), id, mid).await?;
+async fn resolve(
+    app: &App,
+    chat: i64,
+    mid: i64,
+    kind: MediaKind,
+) -> Result<read::Rendition, Error> {
+    let raw = read::raw_message(app.td.as_ref(), chat, mid).await?;
     if read::restricted(&raw) {
         return Err(Error::Forbidden);
     }
-    let file = read::media_file(&raw).ok_or(Error::NotFound)?;
-    stream(&app, id, file, &headers).await
+    read::rendition(&raw, kind).ok_or(Error::NotFound)
 }
 
 pub async fn sponsor_media(
@@ -59,36 +82,15 @@ async fn sponsored(
     grant.require(id, &["media:read"])?;
     let _permit = app.transfers.try_acquire().map_err(|_| Error::Busy)?;
     let file = sponsor::media(app.td.as_ref(), id, mid, photo).await?;
-    stream(&app, id, file, &headers).await
-}
-
-async fn stream(app: &App, id: i64, file: i64, headers: &HeaderMap) -> Result<Response, Error> {
-    let result=call(app.td.as_ref(),json!({
-        "@type":"downloadFile","file_id":file,"priority":16,"offset":0,"limit":0,"synchronous":true
-    })).await?;
-    let local = &result["local"];
-    if result["id"] != file || local["is_downloading_completed"] != true {
-        return Err(Error::Upstream);
-    }
-    let path = fs::canonicalize(local["path"].as_str().ok_or(Error::Upstream)?)
-        .await
-        .map_err(|_| Error::Upstream)?;
-    if !path.starts_with(app.root.join("files")) {
-        return Err(Error::Forbidden);
-    }
-    let input = fs::File::open(path).await.map_err(|_| Error::Upstream)?;
-    let meta = input.metadata().await.map_err(|_| Error::Upstream)?;
-    if !meta.is_file() {
-        return Err(Error::Upstream);
-    }
-    app.verify(auth::bearer(headers)?)
+    let (input, size) = transfer::complete(&app, file).await?;
+    app.verify(auth::bearer(&headers)?)
         .await?
         .require(id, &["media:read"])?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
             (header::CONTENT_DISPOSITION, "attachment".to_owned()),
-            (header::CONTENT_LENGTH, meta.len().to_string()),
+            (header::CONTENT_LENGTH, size.to_string()),
         ],
         Body::from_stream(ReaderStream::new(input)),
     )
