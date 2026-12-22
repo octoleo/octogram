@@ -1,0 +1,6 @@
+# Only the release inputs used by the Dockerfile may enter the build context.
+**
+!dist/
+dist/**
+!dist/SHA256SUMS-ubuntu24.04
+!dist/octogram_*_ubuntu24.04_amd64.deb

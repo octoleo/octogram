@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish or resume GitHub and VDM APT release from main
+        description: Publish or resume GitHub, VDM APT, GHCR and crates.io from main
         type: boolean
         default: false
       crates_io:
-        description: Publish the released version to crates.io from main
+        description: Retry crates.io alone for the published version on main
         type: boolean
         default: false
 
@@ -44,6 +44,7 @@ jobs:
           cargo build --locked
           bash tests/cli.sh
           bash tests/apt.sh
+          bash tests/github.sh
           php -l examples/feed.php
           node --check examples/feed.mjs
           cargo package --locked --no-verify
@@ -101,9 +102,49 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  container:
+    name: Build and test Docker and Compose
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: octogram-ubuntu24.04-amd64
+          path: dist
+      - name: Build the image from the tested Noble package and exercise the service
+        shell: bash
+        run: |
+          version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          image=ghcr.io/octoleo/octogram
+          test "$(docker compose config --images)" = "$image:$version"
+          test "$(docker compose --env-file .env.example config --images)" = "$image:$version"
+          docker build --provenance=false --build-arg VERSION="$version" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$image:$version" -t "$image:v$version" -t "$image:latest" .
+          bash scripts/test-container.sh "$image:$version" "$version"
+          mkdir docker-release
+          cd docker-release
+          file="octogram_${version}_linux_amd64.docker.tar.gz"
+          docker image save "$image:$version" "$image:v$version" "$image:latest" | gzip -1n > "$file"
+          sha256sum "$file" > SHA256SUMS-docker
+          docker image rm "$image:$version" "$image:v$version" "$image:latest"
+          docker image load --input "$file"
+          for tag in "$version" "v$version" latest; do
+            test "$(docker run --rm --pull never --network none "$image:$tag" --version)" = "octogram $version"
+          done
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: octogram-docker-amd64
+          path: docker-release/*
+          if-no-files-found: error
+          compression-level: 0
+
   release_plan:
     name: Check release version
-    needs: package
+    needs: container
     if: >-
       github.repository == 'octoleo/octogram' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
@@ -123,15 +164,25 @@ jobs:
         run: |
           version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          skip() {
+            echo "::notice::$1"
+            echo "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
           tag=refs/tags/v$version
           if git show-ref --verify --quiet "$tag"; then
-            if [[ $GITHUB_EVENT_NAME == push ]]; then exit 0; fi
+            if [[ $GITHUB_EVENT_NAME == push ]]; then
+              skip "v$version is already tagged. Bump Cargo.toml for a new release or re-run the original failed jobs."
+            fi
             test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA"
           fi
           if [[ $GITHUB_EVENT_NAME == push ]] && git cat-file -e "$BEFORE:Cargo.toml" 2>/dev/null; then
             previous=$(git show "$BEFORE:Cargo.toml" | awk -F '"' '/^version = "/ { print $2; exit }')
-            if [[ $version == "$previous" ]]; then exit 0; fi
+            if [[ $version == "$previous" ]]; then
+              skip "Cargo.toml is still at $version. Merge a version bump to publish, or use Run workflow to resume."
+            fi
           fi
+          echo "Publishing OctoGram $version to GitHub, VDM APT, GHCR and crates.io." >> "$GITHUB_STEP_SUMMARY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   publish_vdm:
@@ -152,18 +203,20 @@ jobs:
       noble: ${{ steps.stage.outputs.noble }}
       resolute: ${{ steps.stage.outputs.resolute }}
       digest: ${{ steps.stage.outputs.digest }}
+      container: ${{ steps.stage.outputs.container }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: octogram-ubuntu*-amd64
+          pattern: octogram-*-amd64
           merge-multiple: true
           path: candidate
-      - name: Pin both packages and archives to this commit, reusing the original bytes on retries
+      - name: Pin packages, archives and the Docker image to this commit, reusing the original bytes on retries
         id: stage
         env:
+          LC_ALL: C
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
@@ -171,6 +224,8 @@ jobs:
           verify() {
             (
               cd "$1"
+              test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" = 8
+              sha256sum "octogram_${VERSION}_linux_amd64.docker.tar.gz" | cmp - SHA256SUMS-docker
               for ubuntu in 24.04 26.04; do
                 name="octogram_${VERSION}_ubuntu${ubuntu}_amd64"
                 sha256sum "$name.deb" "$name.tar.gz" | cmp - "SHA256SUMS-ubuntu$ubuntu"
@@ -182,7 +237,7 @@ jobs:
             jq -c --arg tag "$tag" '.[] | select(.tag_name == $tag)')
           if [[ -z $record ]]; then
             gh release create "$tag" --draft --target "$GITHUB_SHA" --generate-notes \
-              --title "OctoGram $VERSION" candidate/*.deb candidate/*.tar.gz candidate/SHA256SUMS-ubuntu*
+              --title "OctoGram $VERSION" candidate/*.deb candidate/*.tar.gz candidate/SHA256SUMS-*
           elif [[ $(jq -r .draft <<<"$record") == true ]]; then
             test "$(jq -r .target_commitish <<<"$record")" = "$GITHUB_SHA"
           else
@@ -194,9 +249,12 @@ jobs:
             for file in candidate/*; do cmp "$file" "release/${file##*/}"; done
           fi
           cd release
-          echo "noble=$(sha256sum *ubuntu24.04_amd64.deb | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "resolute=$(sha256sum *ubuntu26.04_amd64.deb | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "digest=$(sha256sum -- * | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          {
+            echo "noble=$(sha256sum -- *ubuntu24.04_amd64.deb | cut -d' ' -f1)"
+            echo "resolute=$(sha256sum -- *ubuntu26.04_amd64.deb | cut -d' ' -f1)"
+            echo "container=$(sha256sum -- *.docker.tar.gz | cut -d' ' -f1)"
+            echo "digest=$(sha256sum -- * | sha256sum | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
       - name: Publish missing packages and compare public downloads
         env:
           VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
@@ -251,30 +309,45 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check the staged bytes again and publish the original draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.release_plan.outputs.version }}
           EXPECTED: ${{ needs.publish_vdm.outputs.digest }}
-        shell: bash
-        run: |
-          tag=v$VERSION
-          gh release download "$tag" --dir release
-          test "$(cd release && sha256sum -- * | sha256sum | cut -d' ' -f1)" = "$EXPECTED"
-          if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
-            test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
-            gh release edit "$tag" --draft=false --target "$GITHUB_SHA"
-          fi
-          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+        run: bash scripts/publish-github.sh
+
+  publish_container:
+    name: Publish and verify all Docker tags on GHCR
+    needs: [release_plan, publish_vdm, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load the exact release archive, push and compare registry digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.release_plan.outputs.version }}
+          EXPECTED: ${{ needs.publish_vdm.outputs.container }}
+        run: bash scripts/publish-container.sh
 
   crates_io:
-    name: Publish the Rust crate on request
-    needs: [package, release]
+    name: Publish and verify the Rust crate
+    needs: [container, release]
     if: >-
       github.repository == 'octoleo/octogram' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' && inputs.crates_io && !cancelled() &&
-      needs.package.result == 'success' && (!inputs.publish || needs.release.result == 'success')
+      !cancelled() && needs.container.result == 'success' &&
+      (needs.release.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && inputs.crates_io && !inputs.publish))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     environment: crates-io
@@ -295,6 +368,7 @@ jobs:
             jq -er '.packages[] | select(.name == "octogram") | .version')
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq .draft)" = false
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/v$version" --jq .sha)" = "$GITHUB_SHA"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
           body="$RUNNER_TEMP/crate.json"
           code=$(curl --silent --show-error --retry 2 --max-time 30 --output "$body" \
             --user-agent 'octogram-release (https://github.com/octoleo/octogram)' \
@@ -304,21 +378,50 @@ jobs:
               jq -e '.errors[] | .detail | contains("does not exist")' "$body" >/dev/null
               echo 'initial=true' >> "$GITHUB_OUTPUT" ;;
             200)
-              jq -e --arg v "$version" '
-                .crate.repository == "https://github.com/octoleo/octogram" and
-                (.versions | all(.num != $v))' "$body" >/dev/null ||
-                { echo 'The crate name belongs to another repository or this version is already published.' >&2; exit 1; }
+              jq -e '.crate.repository == "https://github.com/octoleo/octogram"' "$body" >/dev/null ||
+                { echo 'The crate name belongs to another repository.' >&2; exit 1; }
+              if jq -e --arg v "$version" 'any(.versions[]; .num == $v)' "$body" >/dev/null; then
+                echo "OctoGram $version already exists on crates.io. Verifying the download."
+                echo 'published=true' >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
               echo 'initial=false' >> "$GITHUB_OUTPUT" ;;
             *) echo "crates.io lookup failed (HTTP $code)." >&2; exit 1 ;;
           esac
           cargo publish --locked --dry-run
+      - name: Select a configured registry token or trusted publishing
+        id: credential
+        if: steps.check.outputs.published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -n $CARGO_REGISTRY_TOKEN ]]; then
+            echo 'configured=true' >> "$GITHUB_OUTPUT"
+          elif [[ '${{ steps.check.outputs.initial }}' == true ]]; then
+            echo '::error::Set CARGO_REGISTRY_TOKEN with new-crate permission for the first release.'
+            exit 1
+          fi
       - name: Request a short-lived trusted publishing credential
-        if: steps.check.outputs.initial == 'false'
+        if: steps.check.outputs.initial == 'false' && steps.credential.outputs.configured != 'true'
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
       - name: Publish the locked source package
+        if: steps.check.outputs.published != 'true'
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.check.outputs.initial == 'true' && secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: cargo publish --locked
+      - name: Verify public version, repository and download checksum
+        shell: bash
         run: |
-          : "${CARGO_REGISTRY_TOKEN:?The first publish needs a crates-io environment CARGO_REGISTRY_TOKEN}"
-          cargo publish --locked
+          cd "$RUNNER_TEMP"
+          api=https://crates.io/api/v1/crates/octogram
+          fetch=(curl --fail --silent --show-error --location --retry 5 --retry-all-errors --max-time 60
+            --user-agent 'octogram-release (https://github.com/octoleo/octogram)')
+          "${fetch[@]}" "$api/$VERSION" -o version.json
+          checksum=$(jq -er --arg v "$VERSION" '.version |
+            select(.num == $v and .yanked == false) |
+            .checksum' version.json)
+          "${fetch[@]}" "$api/$VERSION/download" -o octogram.crate
+          printf '%s  octogram.crate\n' "$checksum" | sha256sum --check
+          tar -xOf octogram.crate "octogram-$VERSION/Cargo.toml.orig" | grep -Fx 'repository = "https://github.com/octoleo/octogram"'
+          tar -xOf octogram.crate "octogram-$VERSION/.cargo_vcs_info.json" | jq -e --arg sha "$GITHUB_SHA" '.git.sha1 == $sha'
