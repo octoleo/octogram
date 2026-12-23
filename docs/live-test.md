@@ -1,108 +1,126 @@
-# LiveTest on GitHub
+# Running LiveTest in a workspace
 
-LiveTest uses two real, consenting Telegram test users. A GitHub-hosted Actions
-job checks the Noble archive from its own CI run, then starts the test in a
-dedicated GitHub Codespace using [GitHub CLI over SSH](https://cli.github.com/manual/gh_codespace_ssh).
-Both OctoGram processes and the signed webhook receiver run together inside
-that Codespace. You don't need a public endpoint, a self-hosted Actions runner
-or a separate server. Codespaces usage and storage may be billed.
+Use the compiled OctoGram binary and its bundled TDLib on a Linux worker.
+The test starts two processes on separate `127.0.0.1:0` listeners, checks
+`/healthz`, issues short-lived API tokens through the CLI and makes HTTP
+requests against both ports. A signed webhook receiver runs in the same
+workspace on a private Unix socket. No public port, external test server
+or CI-specific login is needed.
 
-TDLib owns each persistent login. The test runs the installed client with its
-own state directory. No session export, Telegram sign-in challenge, database
-key or account archive enters Actions. Keep the Codespace private. Access to
-its terminal is equivalent to access to both logged-in devices.
+## Run the CLI and HTTP tests without Telegram
 
-## Prepare the two test accounts
-
-1. Use **two dedicated regular users**, A and B. Keep real conversations out
-   of these accounts. Save each other as contacts, exchange one private
-   message each way and allow A to add B to groups and channels.
-2. As A, create a **private channel** and a **private supergroup**. Add B
-   as a subscriber and ordinary member. Allow members to post messages and polls.
-   The fixture requires exactly two test users with no linked discussion group. Both must be
-   present. Avoid public usernames, locations, content protection, automatic
-   deletion and slow mode. Leave ordinary members able to post in the group.
-3. After B joins, send a permanent seed message to each target. Verify B can
-   see both. Keep those messages in place. The direct chat is determined from
-   the two verified user IDs.
-
-Each run posts and removes its own test data. It also creates a temporary
-supergroup and channel, renames each, adds B, verifies membership and
-deletes those new chats. Telegram limits creation and invitations. Avoid
-frequent runs and allow time for any Telegram restriction to clear.
-
-## Sign in once on GitHub
-
-Create a dedicated Linux amd64 Codespace from a reviewed commit of this
-repository. Use Ubuntu 24.04 or newer with the default Codespaces SSH server,
-Bash, jq, flock and Node.js 22+ on the noninteractive PATH. Keep all forwarded
-ports private. Use a dedicated GitHub identity with access only to this test
-environment. Keep the two Telegram accounts separate from that identity.
-
-From the **private Codespace terminal**, check out the reviewed source and
-install the OctoGram binary and bundled TDLib from the successful CI run.
-The following commands select the exact Git commit currently checked out.
+From the repository root, point the suite at an extracted package or an
+installed executable. The examples use the Noble package in `dist/app`.
+To obtain it, download the `octogram-ubuntu24.04-amd64` artifact from a
+successful CI run on the reviewed commit. Unzip it into `dist`, then run
 
 ```bash
-set -euo pipefail
-umask 077
-run=$(gh run list -R octoleo/octogram --workflow ci.yml --commit "$(git rev-parse HEAD)" \
-    --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-[[ $run =~ ^[0-9]+$ ]]
-dest=$(mktemp -d)
-gh run download "$run" -R octoleo/octogram -n octogram-ubuntu24.04-amd64 -D "$dest"
-(cd "$dest" && sha256sum -c SHA256SUMS-ubuntu24.04 && tar -xzf octogram_*_ubuntu24.04_amd64.tar.gz)
-bash scripts/live-setup.sh "$dest/octogram"
+mkdir -p dist/app
+(cd dist && sha256sum -c SHA256SUMS-ubuntu24.04 &&
+    tar -xzf octogram_*_ubuntu24.04_amd64.tar.gz -C app)
+dist/app/octogram doctor
+bash tests/cli.sh dist/app/octogram
+bash tests/live-workspace.sh dist/app/octogram
 ```
 
-Enter the application ID and hash from [Telegram](https://my.telegram.org/apps)
-and complete each ordinary Telegram sign-in in the private terminal. Select
-the signed numeric TDLib IDs of the channel and group from the lists. Verify
-the IDs before proceeding. The setup writes dedicated state in
-`~/.local/state/octogram-live/a` and `b`, with target selection in
-`targets.json`. The regular TDLib databases are encrypted. This fixture
-uses separate single-account directories and requires private protected
-storage for local files, including keys, downloaded media and the queue.
-The suite replaces B's webhook configuration. Never reuse a production state
-directory. A rebuild, deletion, inactivity timeout or device revocation can
-require signing in again.
+The first command checks the bundled TDLib. The two scripts use the real
+binary, CLI, storage and HTTP listeners with a synthetic TDLib. The second
+script checks both accounts, rejects invalid targets before writing, and
+checks that a missing or wrong key cannot start a live run. CI runs these
+checks on every pull request with no Telegram secrets. They need Bash, a C
+compiler, jq, curl, PHP with cURL, Node.js 20.11+, util-linux, OpenSSL and GnuPG.
 
-## Configure the GitHub environment
+## Prepare the two real test accounts
 
-In [Settings → Environments](https://github.com/octoleo/octogram/settings/environments)
-create **telegram-live**. Require trusted reviewers and restrict deployments
-to `main` and, during review, `feature/chat-webhooks-and-publishing`.
-Review the exact workflow, harness and candidate commit before approval.
-Never approve a revision you do not trust with the test accounts.
+1. Use two dedicated regular users A and B. Save each other as contacts,
+   exchange one direct message each way and allow A to invite B.
+2. Have A create a private channel and private supergroup. Add B to both as
+   an ordinary subscriber or member. Keep exactly these two users. Allow
+   members to post messages and polls. Disable content protection, automatic
+   deletion and slow mode. Leave the username, location and linked discussion
+   group unset.
+3. After B joins, post a permanent message to each chat. Verify B can read
+   both. The test determines the direct chat from the two Telegram user IDs.
 
-| Environment setting | Value |
-| --- | --- |
-| Variable `LIVE_CODESPACE` | Exact Codespace name, available as `$CODESPACE_NAME` in its terminal |
-| Secret `LIVE_CODESPACE_TOKEN` | Expiring GitHub credential of the Codespace owner authorized for GitHub CLI Codespaces SSH. A classic token uses the `codespace` scope. Avoid additional scopes. |
+## One-time setup
 
-This credential permits remote commands in the owner's Codespaces. Limit
-that identity to the dedicated Codespace, keep its credential in the
-protected environment and revoke it when testing ends. Do not put it in
-repository variables, the repository itself or a test report. Start the
-Codespace and check that an SSH shell finds Node.js and the two private
-directories before the first run.
-
-## Run and interpret
-
-Use **Actions → CI → Run workflow** on the reviewed branch. Enable **Run
-LiveTest** and leave both publication options disabled. The equivalent
-manual dispatch for this PR is
+Use a trusted terminal with the binary, bundled TDLib, Bash, jq, OpenSSL
+and GnuPG. Start from the repository root. Use a new output directory
+outside the checkout on private storage.
 
 ```bash
-gh workflow run ci.yml -R octoleo/octogram \
-    --ref feature/chat-webhooks-and-publishing -f live_test=true
+bash scripts/live-setup.sh dist/app/octogram "$HOME/octogram-live"
 ```
 
-Ordinary pull request checks never receive the environment credential.
-A release from main must pass LiveTest before staging or publication.
-The same workflow run supplies the candidate archive and its checksums.
-The recorded digest identifies the tested Linux amd64 archive. A
-crates.io-only retry still requires an already published matching release.
+The command starts two fresh OctoGram installations. Enter the application
+ID and hash from [Telegram](https://my.telegram.org/apps) and finish both
+ordinary TDLib sign-ins. Select the signed numeric channel and supergroup
+IDs shown by the CLI. The setup encrypts the dedicated test installation
+and target selection with GnuPG and removes its temporary directory.
+
+- `live-test.tar.gpg` is the encrypted test data file. Supply it as a file
+  in the workspace.
+- `live-test.key` holds the generated key. Supply its value as the masked CI
+  secret `OCTOGRAM_LIVE_KEY`. Keep this file outside the repository.
+
+Together these inputs give control of both test accounts. Use only test
+accounts, never production profiles. Keep the key separate from the
+encrypted file. Never upload decrypted files, logs or keys as artifacts.
+Only run reviewed code with the secret. Do not run two jobs against the
+same accounts simultaneously.
+
+## Run in any Linux workspace
+
+Install Node.js 20.11+ (22 or later recommended), Bash, GnuPG, GNU tar
+and coreutils. Pass the binary and encrypted file as arguments. For a
+local run, read the key from the private output directory.
+
+```bash
+OCTOGRAM_LIVE_KEY=$(<"$HOME/octogram-live/live-test.key") \
+    bash scripts/live-test.sh dist/app/octogram "$HOME/octogram-live/live-test.tar.gpg"
+```
+
+The runner verifies the encrypted input before extracting it into a fresh
+private temporary directory. It starts the suite without inheriting the
+key or other CI secrets. A run stops on an unconfirmed identity, missing
+input or wrong target. On exit the runner removes the working state. Use
+a disposable worker or protected temporary filesystem for sensitive data.
+An abrupt machine failure can prevent cleanup.
+
+## GitHub Actions
+
+The [CI job](../.github/workflows/ci.yml) downloads and checks the Ubuntu
+24.04 archive from the same run, then uses its executable directly.
+The encrypted data file can exceed the size of one repository secret.
+
+1. Prefer a private, direct HTTPS download of `live-test.tar.gpg`. Set its
+   read-only URL as repository secret `OCTOGRAM_LIVE_FILE_URL`. The URL
+   must return the file without redirects. If you already supply a file
+   in the checkout using GitHub's [large secret pattern](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#storing-large-secrets),
+   omit the URL and place **only ciphertext** at `.github/live-test.tar.gpg`.
+   Public Git history is permanent. Never commit the key.
+2. Set `OCTOGRAM_LIVE_KEY` under **Settings → Secrets and variables →
+   Actions → Repository secrets**. The GitHub CLI can read it from stdin.
+
+   ```bash
+   gh secret set OCTOGRAM_LIVE_KEY -R octoleo/octogram < "$HOME/octogram-live/live-test.key"
+   ```
+
+3. Choose **Actions → CI → Run workflow**, select the reviewed branch,
+   enable **Run LiveTest** and leave publication disabled. For PR #4 use
+
+   ```bash
+   gh workflow run ci.yml -R octoleo/octogram \
+       --ref feature/chat-webhooks-and-publishing -f live_test=true
+   ```
+
+The live step runs only on explicit dispatch or a planned release.
+A release requires a successful live step before staging. A routine PR
+never receives the key. The CLI issues fresh OctoGram grants for each run.
+The encrypted test installation stays unchanged. Recreate it and rotate
+its key if either user signs out or Telegram revokes authorization.
+
+## What a live pass means
 
 | Exercise | Evidence required |
 | --- | --- |
@@ -119,9 +137,8 @@ network condition. The CLI catalog reports policy, independently of live
 coverage. Never log a Telegram response to diagnose a public CI failure.
 Check the failing phase and inspect only the disposable accounts in private.
 
-The suite uses temporary grants, serialized execution and best-effort cleanup
-on failure. A lost connection, interrupted creation or a hard process kill may
-leave data behind. Inspect the dedicated chats and remove only test objects
-whose names start with `og-`. Check for remaining test processes and grants
-before another run. To retire the fixture, terminate its two Telegram devices,
-delete the Codespace and revoke the GitHub test credential.
+LiveTest removes its own messages and temporary chats. Telegram can limit
+chat creation and invitations. A failed or interrupted run may leave
+test content behind. Inspect only the dedicated chats for items starting
+with `og-`. To retire the test installation, revoke both OctoGram devices
+in Telegram and remove the key and encrypted input from CI.

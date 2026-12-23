@@ -12,7 +12,7 @@ the tag in advance. GitHub creates it when CI publishes the release.
 
 ## One-time configuration
 
-- Set up [two dedicated Telegram accounts for LiveTest](live-test.md) and the protected `telegram-live` environment before publishing.
+- Set up [two dedicated Telegram accounts for LiveTest](live-test.md) and configure the encrypted test file and repository secret `OCTOGRAM_LIVE_KEY` before publishing.
 
 - In the `vdm-packages` environment, set the variable `VDM_PACKAGES_USER`
   and secret `VDM_PACKAGES_TOKEN` for a Gitea user with package write access.

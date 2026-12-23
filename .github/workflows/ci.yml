@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       live_test:
-        description: Run LiveTest against both dedicated Telegram accounts on GitHub
+        description: Run LiveTest with two real Telegram test accounts in the job workspace
         type: boolean
         default: false
       publish:
@@ -44,13 +44,14 @@ jobs:
         run: |
           bash scripts/check-schema.sh
           bash -n scripts/live-setup.sh
-          bash -n scripts/live-github.sh
+          bash -n scripts/live-test.sh
           node --check tests/live.mjs
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo build --locked
           bash tests/cli.sh
+          bash tests/live-workspace.sh
           bash tests/storage.sh
           sudo apt-get install -y gocryptfs
           bash tests/storage.sh --encrypted
@@ -196,18 +197,65 @@ jobs:
           echo "Publishing OctoGram $version to GitHub, VDM APT, GHCR and crates.io." >> "$GITHUB_STEP_SUMMARY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  live_test:
-    name: LiveTest
+  workspace:
+    name: Packaged CLI and API
     needs: [container, release_plan]
     if: >-
-      !cancelled() && github.repository == 'octoleo/octogram' && needs.container.result == 'success' &&
-      (needs.release_plan.outputs.version != '' || (github.event_name == 'workflow_dispatch' && inputs.live_test))
-    uses: ./.github/workflows/live-test.yml
+      !cancelled() && needs.container.result == 'success' &&
+      (needs.release_plan.result == 'success' || needs.release_plan.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    concurrency:
+      group: ${{ (needs.release_plan.outputs.version != '' || inputs.live_test) && 'octogram-live' || github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: octogram-ubuntu24.04-amd64
+          path: dist
+      - name: Verify and unpack the binary and bundled TDLib
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS-ubuntu24.04
+          mkdir app
+          tar -xzf octogram_*_ubuntu24.04_amd64.tar.gz -C app
+          app/octogram doctor
+      - name: Test the CLI and loopback API with a local TDLib fixture
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq php-cli php-curl
+          bash tests/cli.sh dist/app/octogram
+          bash tests/live-workspace.sh dist/app/octogram
+      - name: Obtain the encrypted test file if supplied by URL
+        if: >-
+          needs.release_plan.outputs.version != '' ||
+          (github.event_name == 'workflow_dispatch' && inputs.live_test)
+        env:
+          FILE_URL: ${{ secrets.OCTOGRAM_LIVE_FILE_URL }}
+        run: |
+          if [[ -n $FILE_URL ]]; then
+            umask 077
+            curl --disable --fail --silent --proto '=https' --max-time 60 \
+              --output "$RUNNER_TEMP/live-test.tar.gpg" -- "$FILE_URL"
+          fi
+      - name: LiveTest with real Telegram users and signed webhooks
+        if: >-
+          needs.release_plan.outputs.version != '' ||
+          (github.event_name == 'workflow_dispatch' && inputs.live_test)
+        env:
+          OCTOGRAM_LIVE_KEY: ${{ secrets.OCTOGRAM_LIVE_KEY }}
+        run: |
+          file="$RUNNER_TEMP/live-test.tar.gpg"
+          if [[ ! -f $file ]]; then file=.github/live-test.tar.gpg; fi
+          bash scripts/live-test.sh dist/app/octogram "$file"
 
   publish_vdm:
     name: Stage the tested release and publish to VDM
-    needs: [release_plan, live_test]
-    if: needs.release_plan.outputs.version != '' && needs.live_test.result == 'success'
+    needs: [release_plan, workspace]
+    if: needs.release_plan.outputs.version != '' && needs.workspace.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: vdm-packages

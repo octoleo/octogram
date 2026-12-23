@@ -115,6 +115,6 @@ bash tests/github.sh
 
 The CLI test uses a local TDLib fixture. The [native smoke test](docs/tdlib.md) opens the real JSON library without Telegram credentials. See [release instructions](docs/releases.md) for GitHub, VDM APT, GHCR and crates.io.
 
-[LiveTest setup](docs/live-test.md) covers two GitHub-hosted Telegram test users, the release gate and the exact scenarios verified.
+[Workspace tests](docs/live-test.md) accept an extracted OctoGram binary. Run the CLI and HTTP checks locally or in CI. LiveTest adds two real Telegram users and a signed webhook receiver on the same worker.
 
 OctoGram is licensed under [Apache-2.0](LICENSE). Bundled TDLib uses the [Boost Software License 1.0](https://github.com/tdlib/td/blob/master/LICENSE_1_0.txt).
