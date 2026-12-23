@@ -3,6 +3,8 @@ mod access;
 mod api;
 mod auth;
 mod bot;
+mod bridge;
+mod catalog;
 mod config;
 mod error;
 mod events;
@@ -10,6 +12,7 @@ mod media;
 mod oidc;
 mod read;
 mod sponsor;
+mod storage;
 mod td;
 mod webhooks;
 mod write;
@@ -36,12 +39,17 @@ struct Cli {
     /// Private account directory. Defaults to $XDG_STATE_HOME/octogram or ~/.local/state/octogram.
     #[arg(long, env = "OCTOGRAM_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
+    /// Select an isolated encrypted account, using a short local name.
+    #[arg(long, env = "OCTOGRAM_ACCOUNT", global = true)]
+    account: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the pinned TDLib signatures and reviewed policies as JSON.
+    Capabilities,
     /// Save Telegram credentials, generate a private key and sign in interactively.
     Setup,
     /// Sign in again using the existing configuration.
@@ -78,13 +86,31 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    let runtime = tokio::runtime::Runtime::new()?;
+    if matches!(
+        cli.command,
+        Command::Capabilities | Command::Doctor | Command::OidcLogin { .. }
+    ) {
+        return runtime.block_on(execute(cli.command, None));
+    }
+    let base = config::private_dir(cli.state_dir)?;
+    let interactive = matches!(cli.command, Command::Setup | Command::Login);
+    let state = storage::Storage::open(base, cli.account.as_deref(), interactive)?;
+    let result = runtime.block_on(execute(cli.command, Some(&state)));
+    // Drop connections and join blocking SQLite work before unmount or purge.
+    drop(runtime);
+    state.finish()?;
+    result
+}
+
+async fn execute(command: Command, state: Option<&storage::Storage>) -> Result<()> {
     let issuer = env::var("OCTOGRAM_OIDC_ISSUER").ok();
     let audience = env::var("OCTOGRAM_OIDC_AUDIENCE").ok();
     let mut provider = None;
-    match &cli.command {
+    match &command {
+        Command::Capabilities => return catalog::print(),
         Command::Doctor => {
             println!("TDLib {} ready", td::doctor().await?);
             return Ok(());
@@ -112,17 +138,23 @@ async fn main() -> Result<()> {
         _ => {}
     }
 
-    let root = config::private_dir(cli.state_dir)?;
-    if let Command::Token { command } = cli.command {
-        return access::Store::open(&root)?.run(command);
+    let state = state.context("Missing account state")?;
+    let root = state.root.clone();
+    if let Command::Token { command } = command {
+        return access::manage(&root, command);
     }
-    if let Command::Webhook { command } = cli.command {
+    if let Command::Webhook { command } = command {
         return webhooks::manage(&root, command);
     }
-    let credentials = config::credentials(&root, matches!(cli.command, Command::Setup))?;
-    let interactive = matches!(cli.command, Command::Setup | Command::Login);
-    let td = Arc::new(td::Td::connect(&root, credentials, interactive).await?);
-    let result = run_connected(td.clone(), root, cli.command, provider).await;
+    let credentials = config::credentials(&root, matches!(command, Command::Setup))?;
+    let interactive = matches!(command, Command::Setup | Command::Login);
+    let td =
+        Arc::new(td::Td::connect(&root, credentials, interactive, state.revoke.clone()).await?);
+    let result = tokio::select! {
+        biased;
+        _=td.lost_authorization()=> Err(anyhow::anyhow!("Telegram authorization lost")),
+        result=run_connected(td.clone(), root, command, provider)=>result,
+    };
     td.close().await;
     result
 }

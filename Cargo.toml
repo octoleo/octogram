@@ -18,6 +18,7 @@ hmac = "0.12"
 humantime = "2"
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 libloading = "0.8"
+libc = "0.2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rpassword = "7"

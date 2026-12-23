@@ -55,10 +55,19 @@ void td_send(int client, const char *request) {
             emit(id, "\"@type\":\"ok\"");
         }
     } else if (CALL("getMe")) {
-        if (!strcmp(mode, "bot"))
+        if (!strcmp(mode,"revoked")) {
+            STATE("LoggingOut");
+            STATE("Closing");
+            STATE("Closed");
+        } else if (!strcmp(mode, "bot"))
             emit(id, "\"@type\":\"user\",\"id\":7,\"type\":{\"@type\":\"userTypeBot\"}");
         else
-            emit(id, "\"@type\":\"user\",\"id\":7,\"type\":{\"@type\":\"userTypeRegular\"}");
+            emit(id, "\"@type\":\"user\",\"id\":7,\"type\":{\"@type\":\"userTypeRegular\"},"
+                     "\"phone_number\":\"private-number\"");
+    } else if (CALL("createNewSupergroupChat")) {
+        assert(strstr(request, "\"is_channel\":true") && strstr(request, "\"title\":\"News\""));
+        emit(id, "\"@type\":\"chat\",\"id\":-1000000000007,\"title\":\"News\","
+                 "\"type\":{\"@type\":\"chatTypeSupergroup\",\"supergroup_id\":7,\"is_channel\":true}");
     } else if (CALL("getChats")) {
         emit(id, CALL("chatListArchive") ? "\"@type\":\"chats\",\"chat_ids\":[314]"
                                         : "\"@type\":\"chats\",\"chat_ids\":[-42]");

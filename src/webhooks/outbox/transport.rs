@@ -1,12 +1,13 @@
 //! Every attempt resolves afresh and connects only to the validated addresses.
 //! Never log the URL, credentials, reqwest errors, request or response bodies.
-use super::{Hook, Job};
+use super::{Hook, Job, Queue, Telegram};
 use anyhow::{ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use reqwest::{header, redirect, Client, RequestBuilder, StatusCode, Url};
 use sha2::Sha256;
 use std::{
     net::IpAddr,
+    os::unix::fs::FileTypeExt,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,6 +16,8 @@ pub(super) enum Outcome {
     Delivered,
     Retry(u64),
     Failed,
+    Suppress,
+    Paused,
 }
 
 // Conservatively exclude special-purpose networks in the IANA registries.
@@ -50,7 +53,21 @@ fn host(url: &Url) -> Result<&str> {
     Ok(name.trim_matches(['[', ']']))
 }
 
-pub(in crate::webhooks) fn validate_url(value: &str) -> Result<()> {
+const LOCAL_PREFIX: &str = "http+unix://localhost/";
+
+pub(in crate::webhooks) fn validate_url(value: &str, signed: bool) -> Result<()> {
+    if let Some(label) = value.strip_prefix(LOCAL_PREFIX) {
+        ensure!(signed, "Local webhook receivers require a signing secret");
+        ensure!(
+            (1..=64).contains(&label.len())
+                && !matches!(label, "." | "..")
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+            "Invalid local webhook name"
+        );
+        return Ok(());
+    }
     ensure!(
         value.len() <= 4096 && !value.chars().any(char::is_control),
         "Invalid webhook URL"
@@ -113,22 +130,46 @@ fn classify(status: StatusCode, retry_after: Option<&header::HeaderValue>) -> Ou
     }
 }
 
-async fn attempt(hook: &Hook, job: &Job) -> Result<Outcome> {
-    let url = Url::parse(&hook.url)?;
-    let name = host(&url)?;
-    let port = url.port_or_known_default().context("Missing port")?;
-    let addresses: Vec<_> = tokio::net::lookup_host((name, port)).await?.collect();
-    if addresses.is_empty() || !addresses.iter().all(|addr| public(addr.ip())) {
-        return Ok(Outcome::Failed);
-    }
+async fn attempt(hook: &Hook, job: &Job, queue: &Queue, td: &dyn Telegram) -> Result<Outcome> {
     let client = Client::builder()
-        .https_only(true)
         .no_proxy()
         .redirect(redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(5))
-        .resolve_to_addrs(name, &addresses)
-        .build()?;
+        .connect_timeout(Duration::from_secs(5));
+    let (client, url) = if let Some(label) = hook.url.strip_prefix(LOCAL_PREFIX) {
+        // This URL can only choose a route. Neither the filesystem path nor
+        // the TCP transport is configurable for a local receiver.
+        validate_url(&hook.url, hook.secret.is_some())?;
+        let file = tokio::fs::symlink_metadata(&queue.socket).await?;
+        ensure!(
+            file.file_type().is_socket(),
+            "Expected private receiver socket"
+        );
+        (
+            client.unix_socket(queue.socket.clone()).build()?,
+            Url::parse(&format!("http://localhost/{label}"))?,
+        )
+    } else {
+        let url = Url::parse(&hook.url)?;
+        let name = host(&url)?;
+        let port = url.port_or_known_default().context("Missing port")?;
+        let addresses: Vec<_> = tokio::net::lookup_host((name, port)).await?.collect();
+        if addresses.is_empty() || !addresses.iter().all(|addr| public(addr.ip())) {
+            return Ok(Outcome::Failed);
+        }
+        (
+            client
+                .https_only(true)
+                .resolve_to_addrs(name, &addresses)
+                .build()?,
+            url,
+        )
+    };
+    // The source message may have been removed or the account signed out
+    // while DNS was resolving. No HTTP request has started yet.
+    if !queue.pending(&job.delivery).await? || !td.is_ready() {
+        return Ok(Outcome::Paused);
+    }
     post(&client, url, hook, job).await
 }
 
@@ -141,9 +182,9 @@ async fn post(client: &Client, url: Url, hook: &Hook, job: &Job) -> Result<Outco
     ))
 }
 
-pub(super) async fn send(hook: &Hook, job: &Job) -> Outcome {
+pub(super) async fn send(hook: &Hook, job: &Job, queue: &Queue, td: &dyn Telegram) -> Outcome {
     // Limit the whole operation, including DNS. Discard any error details.
-    match tokio::time::timeout(Duration::from_secs(10), attempt(hook, job)).await {
+    match tokio::time::timeout(Duration::from_secs(10), attempt(hook, job, queue, td)).await {
         Ok(Ok(outcome)) => outcome,
         _ => Outcome::Retry(0),
     }
@@ -173,9 +214,9 @@ mod tests {
             "https://[fd00::1]",
             "https://[fe80::1]",
         ] {
-            assert!(validate_url(value).is_err(), "{value}");
+            assert!(validate_url(value, true).is_err(), "{value}");
         }
-        assert!(validate_url("https://example.org/events").is_ok());
+        assert!(validate_url("https://example.org/events", false).is_ok());
         assert!(public("2606:4700:4700::1111".parse().unwrap()));
         assert!(public("1.1.1.1".parse().unwrap()));
     }
@@ -190,6 +231,7 @@ mod tests {
             body: br#"{"type":"new"}"#.to_vec(),
             attempts: 0,
             wait: 0,
+            message: None,
         };
         let client = Client::new();
         let url = Url::parse("https://example.org/events")?;
@@ -214,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn redirects_and_permanent_errors_stop_retries() {
+    fn redirects_and_permanent_errors_are_separate_from_transient_failures() {
         assert_eq!(classify(StatusCode::ACCEPTED, None), Outcome::Delivered);
         for code in [301, 307, 400, 401, 403, 404, 410] {
             let status = StatusCode::from_u16(code).unwrap();
@@ -229,7 +271,7 @@ mod tests {
 
     #[tokio::test]
     async fn receiver_can_deduplicate_after_a_retry() -> Result<()> {
-        use crate::webhooks::outbox::{finish, next, open, put, status};
+        use crate::webhooks::outbox::{finish, next, open, status, tests::insert};
         use axum::{body::Bytes, routing, Router};
         use std::sync::{
             atomic::{AtomicBool, Ordering},
@@ -263,11 +305,12 @@ mod tests {
                 .unwrap();
         });
         let dir = tempfile::tempdir()?;
+        crate::config::pin_account(dir.path(), 7)?;
         let mut db = open(dir.path())?;
         let mut hook = test_hook();
         hook.bearer = Some("receiver-only".into());
         let body = br#"{"type":"new"}"#;
-        put(&mut db, "a", body)?;
+        insert(&mut db, "a", body)?;
         let first = next(&mut db, "a")?.unwrap();
         let result = post(&client, url.clone(), &hook, &first).await?;
         assert_eq!(result, Outcome::Retry(0));

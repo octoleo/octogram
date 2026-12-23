@@ -7,10 +7,16 @@ use std::{
 #[test]
 fn private_atomic_configuration_and_redacted_listing() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    config::pin_account(dir.path(), 7)?;
     let path = dir.path().join(FILE);
     assert!(load(dir.path())?.is_empty());
     let input=br#"[{"name":"news","chat":-7,"url":"https://example.org/private-path","bearer":"receiver-token","secret":"0123456789abcdef0123456789abcdef"}]"#;
     configure(dir.path(), input)?;
+    let saved = std::fs::read(&path)?;
+    let other = tempfile::tempdir()?;
+    config::pin_account(other.path(), 8)?;
+    std::fs::copy(&path, other.path().join(FILE))?;
+    assert!(load(other.path()).is_err());
     assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
     let original = load(dir.path())?.remove(0);
     let listing = original.summary().to_string();
@@ -24,6 +30,12 @@ fn private_atomic_configuration_and_redacted_listing() -> Result<()> {
     assert_ne!(changed.key(), original.key());
     for bad in [
         r#"[{"name":"x","chat":0,"url":"https://example.org"}]"#,
+        r#"[{"name":"x","chat":777000,"url":"https://example.org"}]"#,
+        r#"[{"name":"x","chat":-7,"account_updates":true,"url":"https://example.org"}]"#,
+        r#"[{"name":"x","chat":-7,"payload":"update","url":"https://example.org"}]"#,
+        r#"[{"name":"x","account_updates":true,"payload":"message","url":"https://example.org"}]"#,
+        r#"[{"name":"x","account_updates":true,"events":["new"],"url":"https://example.org"}]"#,
+        r#"[{"name":"x","url":"https://example.org"}]"#,
         r#"[{"name":"x","chat":-7,"url":"https://example.org","secret":"short"}]"#,
         r#"[{"name":"x","chat":-7,"url":"https://example.org","bearer":"bad\ntoken"}]"#,
         r#"[{"name":"x","chat":-7,"url":"https://example.org","events":["unknown"]}]"#,
@@ -32,7 +44,7 @@ fn private_atomic_configuration_and_redacted_listing() -> Result<()> {
         r#"[{"name":"x","chat":-7,"url":"https://example.org","unknown":true}]"#,
     ] {
         assert!(configure(dir.path(), bad.as_bytes()).is_err());
-        assert_eq!(std::fs::read(&path)?, input);
+        assert_eq!(std::fs::read(&path)?, saved);
     }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
     assert!(load(dir.path()).is_err());
@@ -108,7 +120,7 @@ async fn edits_deletes_and_unavailable_content_do_not_leak_raw_updates() {
     let td = Fixture::default();
     let mut hook = test_hook();
     hook.payload = Payload::Message;
-    hook.events = vec!["edited".into(), "deleted".into()];
+    hook.events = Some(vec!["edited".into(), "deleted".into()]);
     let hooks = [hook];
     let mut edit =
         json!({"@type":"updateMessageEdited","chat_id":-7,"message_id":42,"raw":"private"});
@@ -164,6 +176,7 @@ impl Telegram for StreamFixture {
 #[tokio::test]
 async fn one_chat_lease_routes_only_matching_updates_to_independent_queues() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    config::pin_account(dir.path(), 7)?;
     let td = Arc::new(StreamFixture {
         updates: broadcast::channel(8).0,
         closed: tokio::sync::Notify::new(),
@@ -176,12 +189,12 @@ async fn one_chat_lease_routes_only_matching_updates_to_independent_queues() -> 
     let (sender, rx) = broadcast::channel(8);
     let mut monitor = Monitor {
         updates: Some(td.subscribe()),
-        groups: BTreeMap::from([(-7, sender)]),
+        groups: BTreeMap::from([(Some(-7), sender)]),
         workers: tokio::task::JoinSet::new(),
     };
     monitor
         .workers
-        .spawn(watch_chat(td.clone(), -7, hooks, outbox, rx));
+        .spawn(watch(td.clone(), Some(-7), hooks, outbox, rx));
     let job = tokio::spawn(monitor.run());
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -200,9 +213,12 @@ async fn one_chat_lease_routes_only_matching_updates_to_independent_queues() -> 
         .query_map([], |row| row.get::<_, Vec<u8>>(0))?
         .map(|body| Ok(serde_json::from_slice::<Value>(&body?)?))
         .collect::<Result<Vec<_>>>()?;
+    let event = &payloads[0]["event_id"];
+    assert_eq!(event.as_str().unwrap().len(), 32);
+    assert_eq!(event, &payloads[1]["event_id"]);
     assert_eq!(
         payloads[0],
-        json!({"type":"new","chat_id":"-7","message_ids":["42"]})
+        json!({"type":"new","chat_id":"-7","message_ids":["42"],"event_id":event})
     );
     assert_eq!(payloads[1]["message"]["text"], "hello");
     Ok(())
@@ -232,4 +248,156 @@ async fn partial_rich_content_is_expanded_only_for_visible_full_deliveries() {
     assert_eq!(big[0].1["message_unavailable"], true);
     assert_eq!(big[0].1["message_ids"], json!(["42"]));
     assert!(big[0].1.get("message").is_none());
+}
+
+#[tokio::test]
+async fn account_updates_require_opt_in_and_keep_event_metadata_separate() -> Result<()> {
+    let hooks = parse(
+        br#"[
+        {"name":"notify","account_updates":true,"url":"https://example.org/notify"},
+        {"name":"all","account_updates":true,"payload":"update","url":"https://example.org/all"},
+        {"name":"one","chat":-7,"url":"https://example.org/one"}
+    ]"#,
+    )?;
+    let raw = json!({"@type":"updateNewMessage","message":message(),"undeclared":"private"});
+    let account = account_deliveries(81, &hooks, &raw);
+    assert_eq!(account.len(), 2);
+    assert_eq!(
+        account[0].1,
+        json!({"type":"account_update","update_type":"updateNewMessage","account_id":"81"})
+    );
+    assert_eq!(account[1].1["update"]["message"]["id"], 42);
+    assert!(!account[1].1.to_string().contains("private"));
+    let chat = deliveries(&Fixture::default(), -7, &hooks, &raw).await;
+    assert_eq!(chat.len(), 1);
+    assert_eq!(chat[0].0.name, "one");
+    assert!(chat[0].1.get("account_id").is_none());
+    assert!(
+        account_deliveries(81, &hooks, &json!({"@type":"updateAuthorizationState"})).is_empty()
+    );
+    let mut login = raw;
+    login["message"]["chat_id"] = json!(777000);
+    assert!(account_deliveries(81, &hooks, &login).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn deletion_or_expiry_purges_queued_bodies_even_without_delete_subscription() -> Result<()> {
+    let hooks = parse(
+        br#"[
+        {"name":"all","account_updates":true,"payload":"update","url":"https://example.org/all"},
+        {"name":"one","chat":-7,"payload":"message","url":"https://example.org/one"}
+    ]"#,
+    )?;
+    let dir = tempfile::tempdir()?;
+    config::pin_account(dir.path(), 81)?;
+    let outbox = outbox::Outbox::offline(dir.path(), &hooks)?;
+    let td = Fixture::default();
+    let raw = json!({"@type":"updateNewMessage","message":message()});
+    for invalidate in [
+        json!({"@type":"updateDeleteMessages","chat_id":-7,"from_cache":false,"message_ids":[42]}),
+        json!({"@type":"updateMessageContent","chat_id":-7,"message_id":42,"new_content":{"@type":"messageExpiredVideo"}}),
+    ] {
+        let id = event_id();
+        outbox
+            .persist(None, account_deliveries(81, &hooks, &raw), &id, &raw)
+            .await?;
+        outbox
+            .persist(Some(-7), deliveries(&td, -7, &hooks, &raw).await, &id, &raw)
+            .await?;
+        assert_eq!(outbox::status(dir.path())?["pending"], 2);
+        for scope in [Some(-7), None] {
+            outbox
+                .persist(scope, vec![], &event_id(), &invalidate)
+                .await?;
+        }
+        assert_eq!(outbox::status(dir.path())?["pending"], 0);
+    }
+    assert_eq!(outbox::status(dir.path())?["suppressed"], 4);
+    let mut temporary = raw;
+    temporary["message"]["auto_delete_in"] = json!(15.0);
+    let scoped = deliveries(&td, -7, &hooks, &temporary).await;
+    assert_eq!(scoped[0].1["message_unavailable"], true);
+    let full = account_deliveries(81, &hooks, &temporary);
+    assert_eq!(full[0].1["update_unavailable"], true);
+    assert!(!full[0].1.to_string().contains("hello"));
+    Ok(())
+}
+
+#[test]
+fn local_transport_rejects_unsigned_or_nonliteral_routes() {
+    for url in [
+        "http+unix://localhost/",
+        "http+unix://localhost/a/b",
+        "http+unix://localhost/..",
+        "http+unix://localhost/../x",
+        "http+unix://localhost/%2Ftmp",
+        "http+unix://localhost:80/x",
+        "http+unix://remote/x",
+        "http+unix://localhost/x?q=1",
+        "http+unix://localhost/x#anchor",
+        "http+unix://user@localhost/x",
+    ] {
+        assert!(outbox::validate_url(url, true).is_err());
+    }
+    assert!(outbox::validate_url("http+unix://localhost/changes", false).is_err());
+    assert!(parse(br#"[{"name":"x","chat":42,"url":"http+unix://localhost/changes"}]"#).is_err());
+}
+
+#[tokio::test]
+async fn signed_local_delivery_uses_the_fixed_account_socket() -> Result<()> {
+    use axum::{
+        body::Bytes,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Router,
+    };
+    use hmac::{Hmac, Mac};
+    let dir = tempfile::tempdir()?;
+    config::pin_account(dir.path(), 81)?;
+    let listener = tokio::net::UnixListener::bind(dir.path().join("receiver.sock"))?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let receiver = post(move |headers: HeaderMap, body: Bytes| {
+        let tx = tx.clone();
+        async move {
+            tx.send((headers, body)).await.unwrap();
+            StatusCode::NO_CONTENT
+        }
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/events", receiver))
+            .await
+            .unwrap();
+    });
+    let hooks=parse(br#"[{"name":"local","chat":-7,"url":"http+unix://localhost/events","secret":"0123456789abcdef0123456789abcdef","bearer":"receiver-token"}]"#)?;
+    let td = Arc::new(Fixture::default());
+    let outbox = outbox::Outbox::start(dir.path(), &hooks, td.clone()).await?;
+    let id = event_id();
+    let raw = json!({"@type":"updateNewMessage","message":message()});
+    let items = deliveries(td.as_ref(), -7, &hooks, &raw).await;
+    outbox.persist(Some(-7), items, &id, &raw).await?;
+    let (headers, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await?
+        .unwrap();
+    assert_eq!(headers["authorization"], "Bearer receiver-token");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?["event_id"], id);
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(hooks[0].secret.as_ref().unwrap().as_bytes()).unwrap();
+    mac.update(headers["X-Octogram-Timestamp"].as_bytes());
+    mac.update(b".");
+    mac.update(headers["X-Octogram-Delivery"].as_bytes());
+    mac.update(b".");
+    mac.update(&body);
+    assert_eq!(
+        headers["X-Octogram-Signature"],
+        format!("sha256={:x}", mac.finalize().into_bytes())
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while outbox::status(dir.path()).unwrap()["delivered"] != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    server.abort();
+    Ok(())
 }

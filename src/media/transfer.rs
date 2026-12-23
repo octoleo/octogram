@@ -129,6 +129,7 @@ mod tests {
     }
 
     fn fixture(root: &std::path::Path, reply: Value, offset: u64, limit: u64) -> Arc<App> {
+        crate::config::pin_account(root, 7).unwrap();
         App::new(
             Arc::new(Cache {
                 reply,

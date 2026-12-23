@@ -19,7 +19,7 @@ project="octogram-test-${work##*.}"
 project=${project,,}
 export OCTOGRAM_IMAGE="$image" OCTOGRAM_PORT=0
 unset OCTOGRAM_OIDC_ISSUER OCTOGRAM_OIDC_AUDIENCE OCTOGRAM_OIDC_ONLY OCTOGRAM_OIDC_CLIENT_ID
-unset OCTOGRAM_STATE_DIR OCTOGRAM_LISTEN
+unset OCTOGRAM_ACCOUNT OCTOGRAM_STATE_DIR OCTOGRAM_LISTEN
 unset OCTOGRAM_TRUSTED_PROXY OCTOGRAM_BOT_TOKEN
 unset TELEGRAM_API_ID TELEGRAM_API_HASH OCTOGRAM_DB_KEY OCTOGRAM_TDLIB
 compose=(docker compose -p "$project" --env-file "$work/empty.env" -f compose.yaml -f "$work/fixture.yaml")
@@ -55,10 +55,18 @@ if docker volume inspect "$volume" >/dev/null 2>&1; then
 fi
 touch "$work/started"
 cli=("${compose[@]}" run --rm -T --no-deps --pull never)
+if "${cli[@]}" octogram token create --name premature --chat -42 --scope messages:read \
+    --expires 1h >"$work/unverified" 2>"$work/err"; then
+    echo "A token was issued without a verified account" >&2
+    exit 1
+fi
+[[ ! -s $work/unverified ]]
+grep -q 'No verified Telegram account' "$work/err"
 "${cli[@]}" -e TELEGRAM_API_ID=12345 -e TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
     -e OCTOGRAM_DB_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= octogram setup
 token=$("${cli[@]}" octogram token create --name test --chat -42 --scope messages:read --expires 1h)
-id=$("${cli[@]}" octogram token list | jq -er '.[] | select(.name == "test" and .revoked_at == null) | .id')
+id=$("${cli[@]}" octogram token list |
+    jq -er '.[] | select(.name == "test" and .account_id == 7 and .revoked_at == null) | .id')
 
 # A fresh container must find both the saved account and the same grants.
 "${compose[@]}" up --detach --pull never --no-build octogram

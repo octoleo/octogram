@@ -1,7 +1,10 @@
 //! The public read model is a projection, never a serialized TDLib object.
 //! In particular, chat previews, quoted messages, local paths, remote file IDs,
 //! contact details and arbitrary entity payloads stay inside OctoGram.
-use crate::{call, Error, Telegram};
+use crate::{
+    access::{service_chat, valid_chat},
+    call, Error, Telegram,
+};
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -12,6 +15,10 @@ use rendition::Attachment;
 pub(crate) use rendition::{attachment_id, largest_photo, rendition, Rendition};
 
 pub async fn chat(t: &dyn Telegram, id: i64) -> Result<Value, Error> {
+    // Selected-chat discovery may include a grant issued by an older version.
+    if !valid_chat(id) {
+        return Err(Error::Forbidden);
+    }
     let raw = call(t, json!({"@type":"getChat","chat_id":id})).await?;
     if raw["id"].as_i64() != Some(id) {
         return Err(Error::Upstream);
@@ -29,6 +36,9 @@ pub async fn chat(t: &dyn Telegram, id: i64) -> Result<Value, Error> {
 
 /// Also used for media downloads. The caller must authorize the chat first.
 pub async fn raw_message(t: &dyn Telegram, id: i64, mid: i64) -> Result<Value, Error> {
+    if !valid_chat(id) {
+        return Err(Error::Forbidden);
+    }
     if !(1..(1_i64 << 53)).contains(&mid) {
         return Err(Error::Invalid);
     }
@@ -55,6 +65,9 @@ pub async fn history(
     query: Option<String>,
     kind: Option<String>,
 ) -> Result<Value, Error> {
+    if !valid_chat(id) {
+        return Err(Error::Forbidden);
+    }
     if !(1..=100).contains(&limit) || before.is_some_and(|n| !(1..(1_i64 << 53)).contains(&n)) {
         return Err(Error::Invalid);
     }
@@ -144,10 +157,44 @@ fn positive_id(value: &Value) -> Result<i64, Error> {
     value.as_i64().filter(|n| *n > 0).ok_or(Error::Upstream)
 }
 
+pub(crate) fn expired(content: &Value) -> bool {
+    content["@type"]
+        .as_str()
+        .is_some_and(|tag| tag.starts_with("messageExpired"))
+}
+
+/// Login and verification messages must also stay private when Telegram
+/// identifies their origin in a different dialog, including Saved Messages.
+pub(crate) fn service_message(raw: &Value) -> bool {
+    let origin = &raw["forward_info"]["origin"];
+    let source = &raw["forward_info"]["source"];
+    [
+        &raw["chat_id"],
+        &raw["sender_id"]["user_id"],
+        &raw["sender_id"]["chat_id"],
+        &origin["sender_user_id"],
+        &origin["sender_chat_id"],
+        &origin["chat_id"],
+        &source["chat_id"],
+        &source["sender_id"]["user_id"],
+        &source["sender_id"]["chat_id"],
+    ]
+    .into_iter()
+    .any(|v| v.as_i64().is_some_and(service_chat))
+}
+
+pub(crate) fn short_lived(raw: &Value) -> bool {
+    raw["auto_delete_in"].as_f64().is_some_and(|n| n > 0.0)
+        || raw["ephemeral_message_id"].as_i64().is_some_and(|n| n != 0)
+        || expired(&raw["content"])
+        || service_message(raw)
+}
+
 /// Never export content whose preservation Telegram restricts. Missing
 /// permission information also fails closed.
 pub fn restricted(raw: &Value) -> bool {
     raw["can_be_saved"] != true
+        || short_lived(raw)
         || !raw["self_destruct_type"].is_null()
         || raw["self_destruct_in"].as_f64().unwrap_or(0.0) > 0.0
         || raw["content"]["is_secret"] == true
@@ -290,7 +337,7 @@ fn project(raw: &Value, sender: Option<&Value>) -> Result<Value, Error> {
         "id":id.to_string(), "chat_id":chat_id.to_string(), "type":kind,
         "date":raw["date"].as_i64(), "edit_date":raw["edit_date"].as_i64(),
         "outgoing":raw["is_outgoing"].as_bool(), "reply_to":reply_to,
-        "sender":sender, "topic_id":topic_id,
+        "sender":sender.filter(|_| !protected), "topic_id":topic_id,
         "author_signature":raw["author_signature"].as_str().filter(|s| !s.is_empty() && !protected),
         "text":content["text"]["text"].as_str(), "caption":content["caption"]["text"].as_str(),
         "media":media.map(|item| item.metadata(chat_id, id))

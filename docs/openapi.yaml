@@ -31,6 +31,55 @@ paths:
                 properties:
                   status: {type: string, const: ready}
         '503': {$ref: '#/components/responses/Error'}
+  /v1/tdlib/{method}:
+    post:
+      operationId: invokeTdlib
+      summary: Call an approved TDLib method as the signed-in Telegram user
+      description: |
+        Requires all chats and explicit tdlib:client. Methods with the create
+        policy also require chats:create. This grants account-wide read and
+        write capabilities. Use octogram capabilities to inspect the pinned
+        signatures and policies. Send the method's JSON arguments directly.
+        An optional top-level @type must equal the path method. Object arguments
+        with multiple possible constructors require their own @type.
+        OctoGram rejects private methods, paid actions and file references.
+        For uploads use the scoped media or albums endpoint. See bridge.md
+        for response filtering, sender selection and pending sends.
+      parameters:
+        - name: method
+          in: path
+          required: true
+          description: Case-sensitive function with client or create policy.
+          schema: {type: string, pattern: '^[a-z][A-Za-z0-9]*$'}
+          example: getChatAvailableMessageSenders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                '@type': {type: string}
+              additionalProperties: true
+            example: {chat_id: '-7'}
+      responses:
+        '200':
+          description: Filtered TDLib result. A pending message still needs send confirmation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: ['@type']
+                properties:
+                  '@type': {type: string}
+                additionalProperties: true
+              example:
+                '@type': chatMessageSenders
+                senders:
+                  - '@type': chatMessageSender
+                    sender: {'@type': messageSenderChat, chat_id: -20}
+                    needs_premium: false
+        default: {$ref: '#/components/responses/Error'}
   /v1/chats:
     get:
       operationId: listChats
