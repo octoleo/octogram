@@ -2,15 +2,15 @@
 // No remote response body, identifier, challenge or account state enters CI logs.
 import { spawn, execFileSync } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 
 process.umask(0o077);
-const root = resolve(process.env.HOME, '.local/state/octogram-live');
 const exe = resolve(process.argv[2] || './octogram');
+const root = process.argv[3] && resolve(process.argv[3]);
 const run = 'og-' + randomBytes(8).toString('hex');
 const signing = randomBytes(32).toString('hex');
 let phase = 'setup';
@@ -79,7 +79,7 @@ class Account {
     this.id = id;
     this.args = ['--state-dir',this.dir];
     this.grants = [];
-    assert(/^[1-9][0-9]+$/.test(id) && Number.isSafeInteger(Number(id)));
+    assert(/^[1-9][0-9]*$/.test(id) && Number.isSafeInteger(Number(id)));
     assert(readFileSync(this.dir+'/account','utf8') === id);
   }
   cli(args, input) {
@@ -103,7 +103,7 @@ class Account {
   async launch() {
     this.url=undefined;
     this.child = spawn(exe,[...this.args,'serve','--listen','127.0.0.1:0'],{stdio:['ignore','ignore','pipe']});
-    this.exited = once(this.child, 'exit');
+    this.exited = once(this.child, 'close');
     let log = '';
     this.child.stderr.on('data', buf => {
       log = (log + buf).slice(-2048);
@@ -111,6 +111,9 @@ class Account {
       if (addr) this.url = 'http://' + addr[1];
     });
     await eventually(() => { assert(this.child.exitCode === null); return !!this.url; });
+    const health = await fetch(this.url+'/healthz',{signal:AbortSignal.timeout(5000)});
+    assert(health.ok);
+    await health.body?.cancel();
     const me = await this.td('getMe');
     assert(String(me.id) === this.id && me.phone_number === undefined);
   }
@@ -151,7 +154,7 @@ class Account {
 }
 
 function track(account, chat, id) {
-  assert(/^[1-9][0-9]+$/.test(id));
+  assert(/^[1-9][0-9]*$/.test(id));
   const erase = async () => {
     await account.request('/chats/'+chat+'/messages/'+id,'DELETE');
     cleanup.delete(erase);
@@ -289,28 +292,30 @@ async function administration(a,b,channel) {
 }
 
 async function main() {
-  assert(process.env.OCTOGRAM_GITHUB_LIVE==='1' && Number(process.versions.node.split('.')[0])>=20);
+  assert(root && process.argv.length===4 && Number(process.versions.node.split('.')[0])>=20);
+  assert(lstatSync(root).isDirectory() && (lstatSync(root).mode & 0o077)===0);
   const cfg=JSON.parse(readFileSync(root+'/targets.json','utf8'));
   const {channel,group}=cfg;
   assert(cfg.a!==cfg.b && channel!==group);
-  for (const id of [group,channel]) assert(/^-[1-9][0-9]+$/.test(id) && Number.isSafeInteger(Number(id)));
+  for (const id of [group,channel]) assert(/^-[1-9][0-9]*$/.test(id) && Number.isSafeInteger(Number(id)));
   const a=new Account('a',cfg.a), b=new Account('b',cfg.b);
   const socket=b.dir+'/receiver.sock';
   assert(Buffer.byteLength(socket)<108);
-  if (existsSync(socket)) {assert(lstatSync(socket).isSocket());unlinkSync(socket);}
   const server=createServer(receiver);
-  server.listen(socket);
-  await once(server,'listening');
   const hook=(name,policy)=>({name,url:'http+unix://localhost/'+name,secret:signing,...policy});
   const common={chat:Number(channel),events:['new','edited','deleted']};
   let failed=false;
   try {
-    // Both state directories belong exclusively to these tests.
-    b.cli(['webhook','configure'],JSON.stringify([hook('body',{...common,payload:'message'}),
-      hook('notice',common),hook('group',{chat:Number(group),events:common.events}),
-      hook('account',{account_updates:true,payload:'update'})]));
     step('two independent authorizations');
     await a.start(); await b.start();
+    step('account and chat authorization boundaries');
+    await a.request('/chats?limit=1','GET',undefined,null,[401]);
+    const feed=a.grant('feed',['--chat',channel,'--scope','messages:read']);
+    await a.request('/chats/'+group+'/messages','GET',undefined,feed,[403]);
+    await a.request('/tdlib/getMe','POST',{},feed,[403]);
+    await b.request('/tdlib/getMe','POST',{},a.token,[401]);
+    await a.request('/chats/'+channel+'/messages','POST',{},feed,[403]);
+    step('test chat membership and existing history');
     for (const user of [a,b]) {
       await user.request('/chats?limit=10');
       const state=await user.td('getCurrentState');
@@ -333,13 +338,15 @@ async function main() {
       const dm=await from.td('createPrivateChat',{user_id:to.id,force:false});
       assert(String(dm.id)===to.id);
     }
-    step('account and chat authorization boundaries');
-    const feed=a.grant('feed',['--chat',channel,'--scope','messages:read']);
     await a.request('/chats/'+channel+'/messages?limit=1','GET',undefined,feed);
-    await a.request('/chats/'+group+'/messages','GET',undefined,feed,[403]);
-    await a.request('/tdlib/getMe','POST',{},feed,[403]);
-    await b.request('/tdlib/getMe','POST',{},a.token,[401]);
-    await a.request('/chats/'+channel+'/messages','POST',{},feed,[403]);
+    step('signed webhook receiver');
+    await b.stop();
+    server.listen(socket);
+    await once(server,'listening');
+    b.cli(['webhook','configure'],JSON.stringify([hook('body',{...common,payload:'message'}),
+      hook('notice',common),hook('group',{chat:Number(group),events:common.events}),
+      hook('account',{account_updates:true,payload:'update'})]));
+    await b.launch();
     step('channel create, read, edit, delete and signed webhook retry');
     await lifecycle(a,b,channel,channel,run,true);
     step('group and two-way direct messages');
@@ -362,9 +369,10 @@ async function main() {
     for (const user of [b,a]) {
       try {await user.shutdown();} catch {failed=true;}
     }
-    server.closeAllConnections();
-    server.close();
-    try {b.cli(['webhook','configure'],'[]');} catch {failed=true;}
+    if (server.listening) {
+      server.closeAllConnections();
+      server.close();
+    }
     if (failed) console.error('LiveTest cleanup incomplete. Inspect dedicated test accounts.');
     assert(!failed);
   }

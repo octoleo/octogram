@@ -61,6 +61,8 @@ void td_send(int client, const char *request) {
             STATE("Closed");
         } else if (!strcmp(mode, "bot"))
             emit(id, "\"@type\":\"user\",\"id\":7,\"type\":{\"@type\":\"userTypeBot\"}");
+        else if (!strcmp(mode, "second"))
+            emit(id, "\"@type\":\"user\",\"id\":8,\"type\":{\"@type\":\"userTypeRegular\"}");
         else
             emit(id, "\"@type\":\"user\",\"id\":7,\"type\":{\"@type\":\"userTypeRegular\"},"
                      "\"phone_number\":\"private-number\"");
@@ -73,6 +75,8 @@ void td_send(int client, const char *request) {
             emit(id, "\"@type\":\"error\",\"code\":500,\"message\":\"private-error-details\"");
         else
             emit(id, "\"@type\":\"sessions\",\"sessions\":[{\"@type\":\"session\",\"is_current\":true}]");
+    } else if (CALL("getCurrentState")) {
+        emit(id, "\"@type\":\"updates\",\"updates\":[]");
     } else if (CALL("getChats")) {
         emit(id, CALL("chatListArchive") ? "\"@type\":\"chats\",\"chat_ids\":[314]"
                                         : "\"@type\":\"chats\",\"chat_ids\":[-42]");

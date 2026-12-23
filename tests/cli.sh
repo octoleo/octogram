@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Run after cargo build --locked. The CLI, storage and HTTP server are real.
+# Pass the extracted or installed binary, or run after cargo build --locked.
+# The CLI, storage and HTTP server are real. Only TDLib uses a fixture.
 set -euo pipefail
 umask 077
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-binary="${CARGO_TARGET_DIR:-$root/target}/debug/octogram"
+binary="${1:-${CARGO_TARGET_DIR:-$root/target}/debug/octogram}"
 work=$(mktemp -d)
 pid=
 cleanup() {

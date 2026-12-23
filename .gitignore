@@ -11,3 +11,6 @@
 **/access.sqlite3*
 
 **/webhooks.json
+
+# Keep local LiveTest keys out of source control.
+**/live-test.key
