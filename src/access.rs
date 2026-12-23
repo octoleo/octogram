@@ -36,16 +36,22 @@ const SCOPES: &[&str] = &[
 ];
 const ACCOUNT_SCOPES: &[&str] = &["chats:create", "tdlib:client"];
 
+/// Telegram login and third-party verification codes are never delegated.
+pub(crate) fn service_chat(id: i64) -> bool {
+    matches!(id, 777000 | 424000)
+}
+
 /// Cloud dialogs only. The gap around -2 trillion is reserved for secret chats.
 /// See https://core.telegram.org/api/bots/ids for TDLib's signed ID ranges.
 pub fn valid_chat(id: i64) -> bool {
-    matches!(
-        id,
-        -4_000_000_000_000..=-2_002_147_483_649
-            | -1_997_852_516_352..=-1_000_000_000_001
-            | -999_999_999_999..=-1
-            | 1..=1_099_511_627_775
-    )
+    !service_chat(id)
+        && matches!(
+            id,
+            -4_000_000_000_000..=-2_002_147_483_649
+                | -1_997_852_516_352..=-1_000_000_000_001
+                | -999_999_999_999..=-1
+                | 1..=1_099_511_627_775
+        )
 }
 
 #[derive(Subcommand)]
@@ -190,10 +196,7 @@ impl Grant {
             ensure!(!ids.is_empty(), "at least one chat is required");
             for &id in ids {
                 ensure!(id != 0, "chat ID cannot be zero");
-                ensure!(
-                    valid_chat(id),
-                    "chat ID {id} is outside the supported cloud chat ranges"
-                );
+                ensure!(valid_chat(id), "chat ID {id} is unavailable for delegation");
             }
         }
         ensure!(!self.scopes.is_empty(), "at least one scope is required");
@@ -667,8 +670,10 @@ mod tests {
         let elevated = issue(&["--all-chats", "--scope", "tdlib:client"])?;
         assert!(elevated.require_all(&["tdlib:client"]).is_ok());
         assert!(elevated.require_all(&["chats:create"]).is_err());
-        for id in [0, i64::MAX, -2_000_000_000_000] {
+        for id in [0, i64::MAX, -2_000_000_000_000, 777000, 424000] {
             assert!(full.require(id, &["messages:read"]).is_err());
+            assert!(full.require(id, &["messages:send"]).is_err());
+            assert!(issue(&["--chat", &id.to_string(), "--all-scopes"]).is_err());
         }
         let listed = serde_json::to_value(store.list()?)?;
         assert_eq!(listed[0]["chats"], "all");

@@ -1,7 +1,7 @@
 //! The account-wide client boundary. The route chooses the TDLib function
 //! and OctoGram owns correlation IDs, connection state and the filesystem.
 use crate::{
-    access::{valid_chat, Grant},
+    access::{valid_chat as cloud, Grant},
     api::{Access, Service},
     call, catalog, Error, Telegram,
 };
@@ -14,10 +14,6 @@ use serde_json::{json, Value};
 mod input;
 mod output;
 pub use output::project_update;
-
-fn cloud(chat: i64) -> bool {
-    valid_chat(chat) && !matches!(chat, 777000 | 424000)
-}
 
 fn chat_field(name: &str) -> bool {
     name == "chat_id"

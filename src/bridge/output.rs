@@ -93,18 +93,13 @@ fn suppress(tag: &str, value: &Value) -> bool {
         || (!value["chat_id"].is_null() && blocked_chat(&value["chat_id"]))
         || (tag == "chat" && !value["id"].as_i64().is_some_and(cloud))
         || (tag == "message" && !value["chat_id"].as_i64().is_some_and(cloud))
-        || matches!(
-            value["sender_id"]["user_id"].as_i64(),
-            Some(777000 | 424000)
-        )
+        || read::service_message(value)
         || (tag == "story"
             && (value["can_be_forwarded"] != true || value["is_visible_only_for_self"] == true))
 }
 
 fn restricted(raw: &Value) -> bool {
-    read::restricted(raw)
-        || raw["auto_delete_in"].as_f64().is_some_and(|n| n > 0.0)
-        || raw["content"]["@type"].as_str().is_none_or(private_type)
+    read::restricted(raw) || raw["content"]["@type"].as_str().is_none_or(private_type)
 }
 
 fn project(expected: &str, raw: &Value, mut context: Context, depth: usize) -> Option<Value> {

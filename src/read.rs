@@ -397,6 +397,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_dialogs_are_rejected_before_any_telegram_call() {
+        let t = Fixture::new(vec![]);
+        for id in [777000, 424000] {
+            assert!(matches!(chat(&t, id).await, Err(Error::Forbidden)));
+            assert!(matches!(message(&t, id, 1).await, Err(Error::Forbidden)));
+            assert!(matches!(
+                history(&t, id, None, 10, None, None).await,
+                Err(Error::Forbidden)
+            ));
+        }
+        assert!(t.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn service_origins_and_expiring_messages_cannot_export_content_or_fetch_profiles() {
+        let t = Fixture::new(vec![]);
+        let mut regular = sample(42);
+        regular["sender_id"] = json!({"@type":"messageSenderUser","user_id":8});
+        regular["auto_delete_in"] = json!(0);
+        assert!(!restricted(&regular));
+        for fields in [
+            json!({"chat_id":777000}),
+            json!({"sender_id":{"@type":"messageSenderUser","user_id":424000}}),
+            json!({"forward_info":{"origin":{"@type":"messageOriginUser","sender_user_id":777000}}}),
+            json!({"forward_info":{"source":{"chat_id":424000}}}),
+            json!({"forward_info":{"source":{"sender_id":{"user_id":777000}}}}),
+            json!({"auto_delete_in":0.5}),
+            json!({"ephemeral_message_id":10}),
+            json!({"content":{"@type":"messageExpiredPhoto"}}),
+            json!({"auto_delete_in":5,"content":{"@type":"messageRichMessage","message":{"is_full":false}}}),
+        ] {
+            let mut raw = regular.clone();
+            raw.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let result = normalize(&t, &raw).await.unwrap();
+            assert_eq!(result["type"], "restricted");
+            assert!(result["text"].is_null() && result["sender"].is_null());
+            assert!(result["caption"].is_null() && result["media"].is_null());
+        }
+        assert!(t.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn pagination_handles_a_short_page_and_both_anchor_behaviors() {
         let t = Fixture::new(vec![
             json!({"messages":[sample(100)]}),

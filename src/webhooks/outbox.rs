@@ -3,7 +3,7 @@
 //! because a process can stop between the HTTP acknowledgement and commit.
 mod transport;
 
-use super::{event_id, expired, short_lived, Hook};
+use super::{event_id, expired, Hook};
 use crate::{config, read, Telegram};
 use anyhow::{anyhow, ensure, Result};
 use rand::Rng;
@@ -363,7 +363,7 @@ impl Queue {
                 tokio::time::timeout(Duration::from_secs(5), read::raw_message(td, chat, mid))
                     .await;
             match current {
-                Ok(Ok(raw)) if !read::restricted(&raw) && !short_lived(&raw) => {}
+                Ok(Ok(raw)) if !read::restricted(&raw) => {}
                 Ok(
                     Ok(_)
                     | Err(crate::Error::NotFound | crate::Error::Forbidden | crate::Error::Invalid),

@@ -1,6 +1,10 @@
 //! Operator-managed subscriptions. No HTTP grant can register a destination,
 //! select a different chat, obtain a secret or subscribe to raw TDLib updates.
-use crate::{access, bridge, config, events, read, Telegram};
+use crate::{
+    access, bridge, config, events,
+    read::{self, expired, short_lived},
+    Telegram,
+};
 use anyhow::{ensure, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -133,7 +137,7 @@ fn validate(mut hooks: Vec<Hook>) -> Result<Vec<Hook>> {
         match (hook.chat, hook.account_updates) {
             (Some(chat), false) => {
                 ensure!(
-                    access::valid_chat(chat) && !service_chat(chat),
+                    access::valid_chat(chat),
                     "Invalid webhook chat for {}",
                     hook.name
                 );
@@ -356,25 +360,6 @@ async fn watch(
     }
 }
 
-fn service_chat(id: i64) -> bool {
-    matches!(id, 777000 | 424000)
-}
-
-fn expired(content: &Value) -> bool {
-    content["@type"]
-        .as_str()
-        .is_some_and(|tag| tag.starts_with("messageExpired"))
-}
-
-fn short_lived(raw: &Value) -> bool {
-    raw["auto_delete_in"].as_f64().is_some_and(|n| n > 0.0)
-        || expired(&raw["content"])
-        || raw["sender_id"]["user_id"]
-            .as_i64()
-            .is_some_and(service_chat)
-        || raw["chat_id"].as_i64().is_some_and(service_chat)
-}
-
 fn account_deliveries<'a>(account: i64, hooks: &'a [Hook], raw: &Value) -> Vec<(&'a Hook, Value)> {
     let Some(projected) = bridge::project_update(raw) else {
         return vec![];
@@ -385,9 +370,7 @@ fn account_deliveries<'a>(account: i64, hooks: &'a [Hook], raw: &Value) -> Vec<(
     let event =
         json!({"type":"account_update","account_id":account.to_string(),"update_type":name});
     let mut full = event.clone();
-    if name == "updateNewMessage"
-        && (short_lived(&raw["message"]) || read::restricted(&raw["message"]))
-    {
+    if name == "updateNewMessage" && read::restricted(&raw["message"]) {
         full["update_unavailable"] = json!(true);
     } else {
         full["update"] = projected;
@@ -420,7 +403,7 @@ async fn deliveries<'a>(
     hooks: &'a [Hook],
     update: &Value,
 ) -> Vec<(&'a Hook, Value)> {
-    if service_chat(chat) {
+    if !access::valid_chat(chat) {
         return vec![];
     }
     let Some(event) = events::project(chat, update) else {
