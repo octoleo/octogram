@@ -68,6 +68,11 @@ void td_send(int client, const char *request) {
         assert(strstr(request, "\"is_channel\":true") && strstr(request, "\"title\":\"News\""));
         emit(id, "\"@type\":\"chat\",\"id\":-1000000000007,\"title\":\"News\","
                  "\"type\":{\"@type\":\"chatTypeSupergroup\",\"supergroup_id\":7,\"is_channel\":true}");
+    } else if (CALL("getActiveSessions")) {
+        if (!strcmp(mode, "offline"))
+            emit(id, "\"@type\":\"error\",\"code\":500,\"message\":\"private-error-details\"");
+        else
+            emit(id, "\"@type\":\"sessions\",\"sessions\":[{\"@type\":\"session\",\"is_current\":true}]");
     } else if (CALL("getChats")) {
         emit(id, CALL("chatListArchive") ? "\"@type\":\"chats\",\"chat_ids\":[314]"
                                         : "\"@type\":\"chats\",\"chat_ids\":[-42]");

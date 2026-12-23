@@ -98,7 +98,7 @@ fn suppress(tag: &str, value: &Value) -> bool {
             && (value["can_be_forwarded"] != true || value["is_visible_only_for_self"] == true))
 }
 
-fn restricted(raw: &Value) -> bool {
+pub(super) fn restricted(raw: &Value) -> bool {
     read::restricted(raw) || raw["content"]["@type"].as_str().is_none_or(private_type)
 }
 

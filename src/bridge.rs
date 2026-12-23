@@ -11,6 +11,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+mod forward;
 mod input;
 mod output;
 pub use output::project_update;
@@ -83,9 +84,9 @@ async fn execute(
     }
     let (result, fields) = catalog::signature(method).ok_or(Error::Forbidden)?;
     input::prepare(method, fields, &mut body)?;
-    // Both operations depend on current Telegram state. Refresh the
-    // authorization after reading that state and before acting on it.
-    match method {
+    // Refresh authorization after reading Telegram state and before
+    // acting on it. Ordinary calls need no secondary lookup.
+    let checked = match method {
         "setChatMessageSender" => {
             let sender = body
                 .get("message_sender_id")
@@ -103,7 +104,7 @@ async fn execute(
             {
                 return Err(Error::Forbidden);
             }
-            recheck.await?;
+            true
         }
         "getCallbackQueryAnswer" => {
             let chat = body["chat_id"].as_i64().ok_or(Error::Invalid)?;
@@ -116,9 +117,12 @@ async fn execute(
             {
                 return Err(Error::Forbidden);
             }
-            recheck.await?;
+            true
         }
-        _ => {}
+        _ => forward::check(td, &body).await?,
+    };
+    if checked {
+        recheck.await?;
     }
     let response = call(td, body).await?;
     output::response(result, &response)

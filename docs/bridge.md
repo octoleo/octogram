@@ -91,6 +91,8 @@ td_request sendMessage "$(jq -nc --arg chat "$chat" '{
 
 A 200 indicates a TDLib result. A message with `sending_state` set to `messageSendingStatePending` has a temporary ID. Match `updateMessageSendSucceeded` or `updateMessageSendFailed` by chat and `old_message_id`. The [publishing endpoints](publishing.md) wait for final receipts and support multipart uploads and albums. Check history before retrying a write after a timeout.
 
+For `forwardMessages`, send `chat_id`, `from_chat_id` and 1–100 strictly increasing `message_ids`. Other methods accept at most ten nested `inputMessageForwarded` references per call. OctoGram looks up the sources in batches and rejects the entire request if any source is missing, protected, expiring, pending or scheduled. This also applies when copying a message. Telegram checks final permissions and can return null for individual messages it could not forward.
+
 Other operations use the same endpoint and credentials.
 
 | Method | Arguments |

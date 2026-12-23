@@ -190,3 +190,50 @@ async fn paused_session_never_attempts_delivery_and_expiring_retries_are_suppres
     );
     Ok(())
 }
+
+#[test]
+fn concurrent_destinations_keep_order_and_depth_through_backlog() -> Result<()> {
+    let dir = account()?;
+    let mut db = open(dir.path())?;
+    let hooks: Vec<_> = (0..16)
+        .map(|i| {
+            let mut h = test_hook();
+            h.name = format!("channel-{i}");
+            h
+        })
+        .collect();
+    reconcile(&mut db, &hooks, 42)?;
+    let keys: Vec<_> = hooks.iter().map(Hook::key).collect();
+    // Sixteen recipients share each commit. Retain the first receiver's
+    // backlog while others acknowledge, then recover from an actual reopen.
+    for n in 0..256u32 {
+        let tx = db.transaction()?;
+        for key in &keys {
+            put(
+                &tx,
+                -7,
+                &Record {
+                    key: key.clone(),
+                    payload: n.to_le_bytes().to_vec(),
+                    message: None,
+                    overflow: vec![],
+                },
+            )?;
+        }
+        tx.commit()?;
+    }
+    drop(db);
+    let mut db = open(dir.path())?;
+    assert_eq!(status(dir.path())?["pending"], 4096);
+    let slow = next(&mut db, &keys[0])?.unwrap();
+    finish(&mut db, &slow, Outcome::Retry(120))?;
+    for key in &keys[1..] {
+        let first = next(&mut db, key)?.unwrap();
+        assert_eq!(first.body, 0u32.to_le_bytes());
+        finish(&mut db, &first, Outcome::Delivered)?;
+        assert_eq!(next(&mut db, key)?.unwrap().body, 1u32.to_le_bytes());
+    }
+    assert_eq!(next(&mut db, &keys[0])?.unwrap().delivery, slow.delivery);
+    assert_eq!(status(dir.path())?["pending"], 4081);
+    Ok(())
+}

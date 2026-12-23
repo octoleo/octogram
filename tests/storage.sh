@@ -22,6 +22,9 @@ check_logout() {
     fi
     # A parameter error, even a 401, does not prove logout.
     if OCTOGRAM_FIXTURE=rejected "$binary" "$@" chats 2>/dev/null; then exit 1; fi
+    if OCTOGRAM_FIXTURE=offline timeout 20 "$binary" "$@" serve --listen 127.0.0.1:0 >"$dir/offline" 2>&1; then exit 1; fi
+    grep -Fq 'API and deliveries remain stopped' "$dir/offline"
+    if grep -Eq 'listening on|private-error-details' "$dir/offline"; then exit 1; fi
     "$binary" "$@" token list | jq -e 'length==1' >/dev/null
     if OCTOGRAM_FIXTURE=revoked timeout 45 "$binary" "$@" serve >"$dir/log" 2>&1; then exit 1; fi
     grep -Fq 'Local account removed' "$dir/log"
