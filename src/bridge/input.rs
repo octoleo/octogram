@@ -168,7 +168,10 @@ fn integer(ty: &str, field: &str, value: &mut Value) -> Result<(), Error> {
         return Err(Error::Invalid);
     }
     if (chat_field(field) && n != 0 && !cloud(n))
-        || (matches!(field, "user_id" | "user_ids") && matches!(n, 424000 | 777000))
+        || ((matches!(field, "user_id" | "user_ids")
+            || field.ends_with("_user_id")
+            || field.ends_with("_user_ids"))
+            && crate::access::service_chat(n))
     {
         return Err(Error::Forbidden);
     }
