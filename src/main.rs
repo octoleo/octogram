@@ -182,6 +182,10 @@ async fn run_connected(
         }
         Command::Chats { limit } => list_chats(td.as_ref(), limit).await?,
         Command::Serve { listen, oidc_only } => {
+            // TDLib can satisfy getMe from disk. Before opening the listener or
+            // draining old jobs, wait for an authenticated server round trip
+            // through TDLib. Only its logout update authorizes erasure.
+            td.confirm_session().await?;
             let store = access::Store::open(&root)?;
             let app = api::App::configured(td.clone(), store, provider, oidc_only, root.clone())?;
             let hooks = webhooks::Monitor::start(&root, td.clone()).await?;

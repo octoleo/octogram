@@ -366,6 +366,19 @@ impl Td {
             && self.dispatch.auth.borrow().as_str() == READY
     }
 
+    pub async fn confirm_session(&self) -> Result<()> {
+        let reply = self.call(json!({"@type":"getActiveSessions"})).await?;
+        ensure!(
+            self.is_ready()
+                && reply["@type"] == "sessions"
+                && reply["sessions"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|session| session["is_current"] == true)),
+            "TDLib could not confirm the current session. API and deliveries remain stopped"
+        );
+        Ok(())
+    }
+
     pub async fn lost_authorization(&self) {
         let mut auth = self.dispatch.auth.subscribe();
         let _ = auth

@@ -2,7 +2,9 @@
 
 The default origin is `http://127.0.0.1:8787`. Use HTTPS for remote calls.
 Import [openapi.yaml](openapi.yaml) into your API client for request and response schemas.
-Use one `Authorization: Bearer` header per request. The three message media routes also accept a [temporary signed URL](media.md) in place of this header. All routes except `GET /healthz` require a grant. A valid token cannot access IDs outside that grant. There is no endpoint for executing arbitrary TDLib requests.
+Use one `Authorization: Bearer` header per request. The three message media routes also accept a [temporary signed URL](media.md) in place of this header. All routes except `GET /healthz` require a grant. A valid token cannot access IDs outside that grant. The TDLib client route validates every operation against its pinned catalog.
+
+For an account-wide application, see [calling a reviewed TDLib method](bridge.md). Only an explicit `tdlib:client` grant can use `POST /v1/tdlib/{method}`.
 
 ## Read and paginate
 

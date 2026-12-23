@@ -51,6 +51,30 @@ impl Telegram for Mock {
             | "setPollAnswer"
             | "stopPoll" => json!({"@type":"ok"}),
             "sendMessage" | "editMessageText" => message(),
+            "forwardMessages" | "sendMessageAlbum" => {
+                json!({"@type":"messages","messages":[message()]})
+            }
+            "getMessages" => {
+                let mut rows = vec![];
+                for id in input["message_ids"].as_array().unwrap() {
+                    let mut raw = message();
+                    raw["chat_id"] = input["chat_id"].clone();
+                    raw["id"] = id.clone();
+                    match id.as_i64().unwrap() {
+                        49 => raw["auto_delete_in"] = json!(2.0),
+                        50 => raw["forward_info"] = json!({"origin":{"sender_user_id":777000}}),
+                        51 => raw["can_be_saved"] = json!(false),
+                        52 => raw = Value::Null,
+                        53 => raw["chat_id"] = json!(-90),
+                        54 => raw["id"] = json!(999),
+                        55 => raw["sending_state"] = json!({"@type":"messageSendingStatePending"}),
+                        56 => continue,
+                        _ => {}
+                    }
+                    rows.push(raw);
+                }
+                json!({"@type":"messages","messages":rows})
+            }
             "getMessage" => {
                 let mut msg = message();
                 msg["reply_markup"] = json!({"@type":"replyMarkupInlineKeyboard","rows":[[{
@@ -299,6 +323,91 @@ async fn invalid_nested_values_never_reach_tdlib() {
 }
 
 #[tokio::test]
+async fn forwards_validate_every_source_and_recheck_the_grant_before_writing() {
+    let td = Mock::default();
+    let all = grant(&["tdlib:client"]);
+    let batch = |ids: Vec<i64>| json!({"chat_id":-7,"from_chat_id":"-8","message_ids":ids,"send_copy":true});
+    let nested = |id: i64| {
+        json!({"@type":"inputMessageForwarded","from_chat_id":-8,
+        "message_id":id.to_string(),"copy_options":{"send_copy":true}})
+    };
+    for ids in [
+        vec![],
+        vec![48, 47],
+        vec![47, 47],
+        vec![0],
+        (1..=101).collect(),
+    ] {
+        assert_eq!(
+            execute(&td, &all, "forwardMessages", batch(ids)).await,
+            Err(Error::Invalid)
+        );
+    }
+    let oversized = json!({"chat_id":-7,"input_message_contents":vec![nested(48);11]});
+    assert_eq!(
+        execute(&td, &all, "sendMessageAlbum", oversized).await,
+        Err(Error::Invalid)
+    );
+    assert!(td.0.lock().unwrap().is_empty());
+    for id in 49..=56 {
+        let expected = if id == 56 {
+            Error::Upstream
+        } else {
+            Error::Forbidden
+        };
+        for (method, args) in [
+            ("forwardMessages", batch(vec![48, id])),
+            (
+                "sendMessage",
+                json!({"chat_id":-7,"input_message_content":nested(id)}),
+            ),
+            (
+                "sendMessageAlbum",
+                json!({"chat_id":-7,"input_message_contents":[nested(48),nested(id)]}),
+            ),
+        ] {
+            assert_eq!(
+                execute(&td, &all, method, args).await.unwrap_err(),
+                expected
+            );
+        }
+    }
+    let valid = batch(vec![47, 48]);
+    assert_eq!(
+        super::execute(&td, &all, "forwardMessages", valid.clone(), async {
+            Err(Error::Unauthorized)
+        })
+        .await,
+        Err(Error::Unauthorized)
+    );
+    assert!(td
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| request["@type"] == "getMessages"));
+    td.0.lock().unwrap().clear();
+    execute(&td, &all, "forwardMessages", valid).await.unwrap();
+    execute(
+        &td,
+        &all,
+        "sendMessage",
+        json!({"chat_id":-7,"input_message_content":nested(48)}),
+    )
+    .await
+    .unwrap();
+    let calls = td.0.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(
+        calls[0],
+        json!({"@type":"getMessages","chat_id":-8,"message_ids":[47,48]})
+    );
+    assert_eq!(calls[1]["@type"], "forwardMessages");
+    assert_eq!(calls[2]["message_ids"], json!([48]));
+    assert_eq!(calls[3]["@type"], "sendMessage");
+}
+
+#[tokio::test]
 async fn state_and_individual_updates_use_the_same_policy() {
     let td = Mock::default();
     let state = execute(&td, &grant(&["tdlib:client"]), "getCurrentState", json!({}))
@@ -408,4 +517,52 @@ async fn only_available_senders_and_visible_button_actions_can_be_used() {
     let raw = td.request(json!({"@type":"getMessage"})).await.unwrap();
     let event = project_update(&json!({"@type":"updateNewMessage","message":raw})).unwrap();
     assert!(!event.to_string().contains("QQ=="));
+}
+
+#[tokio::test]
+async fn every_declaration_is_checked_before_any_native_work() {
+    let td = Mock::default();
+    let broad = grant(&["tdlib:client", "chats:create"]);
+    let mut limited = broad.clone();
+    limited.chats = Chats::Selected(vec![-7]);
+    let mut counts = [0; 3];
+    for declaration in include_str!("../tdlib.schema").lines() {
+        let mut words = declaration.split_ascii_whitespace();
+        let category = words.next().unwrap();
+        let method = words.next().unwrap();
+        if let Some(policy) = catalog::policy(method) {
+            counts[0] += 1;
+            assert_eq!(
+                execute(&td, &limited, method, json!({})).await,
+                Err(Error::Forbidden),
+                "{method}"
+            );
+            if !matches!(policy, "client" | "create") {
+                assert_eq!(
+                    execute(&td, &broad, method, json!({})).await,
+                    Err(Error::Forbidden),
+                    "{method}"
+                );
+            } else {
+                counts[1] += 1;
+                assert_eq!(
+                    execute(&td, &broad, method, json!({"@extra":5})).await,
+                    Err(Error::Invalid),
+                    "{method}"
+                );
+            }
+        } else if let Some(policy) = catalog::update_policy(method) {
+            counts[2] += 1;
+            if policy != "event" {
+                assert!(
+                    project_update(&json!({"@type":method})).is_none(),
+                    "{method}"
+                );
+            }
+        } else {
+            assert_eq!(category, "type");
+        }
+    }
+    assert_eq!(counts, [1139, 563, 205]);
+    assert!(td.0.lock().unwrap().is_empty());
 }

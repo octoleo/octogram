@@ -32,6 +32,71 @@ its session exits. End a compromised session from **Telegram → Settings →
 Devices** and revoke all affected API grants. Changing the account requires a
 separate directory so existing permissions cannot follow it.
 
+
+## Named encrypted accounts
+
+Use a separate short name for each Telegram user. Each named account gets its
+own encrypted filesystem, login, grants, queue, downloads, temporary files
+and listener. The process boundary isolates TDLib's native receive loop.
+Keep unrelated accounts under distinct Linux users if process isolation is
+required against local administrators of other accounts.
+
+On a Linux host with FUSE available to the ordinary service user, install
+`gocryptfs` and use the same name on every command. The following example
+uses two listeners. Run the two serve commands in separate terminals or
+under separate supervisors.
+
+```bash
+sudo apt-get install gocryptfs
+octogram --account work setup
+octogram --account work chats
+octogram --account personal setup
+octogram --account personal chats
+octogram --account work serve --listen 127.0.0.1:8787
+octogram --account personal serve --listen 127.0.0.1:8788
+```
+
+`OCTOGRAM_ACCOUNT` is equivalent to `--account`. Names use letters, digits,
+underscores and hyphens. Route each listener separately at your reverse
+proxy. HTTP callers cannot switch profiles. The default hardened systemd
+unit and the Docker example are for the original unnamed directory.
+Named profiles need permission to mount FUSE and a mount namespace shared
+with their administrative CLI. Do not grant a container broad privileges
+to enable FUSE. In a restricted service, supply a private encrypted
+filesystem from the host as the original single-account state directory.
+
+Encrypted files live under `accounts/NAME/encrypted` in the state directory.
+The mounted view under `accounts/NAME/open` is accessible to the service
+while it is running. The last normal CLI or service exit unmounts it.
+Check for an orphaned mount after a forced kill. Missing encryption support
+blocks named-account startup. Keep `OCTOGRAM_KEY_DIR` outside the state
+tree, ideally on separately protected storage. The default key directory
+is `~/.config/octogram/keys`. The key filename depends on the absolute state
+path. Preserve both that path and the key location across upgrades.
+A stolen encrypted volume alone should reveal no message contents.
+An attacker controlling a running service or both the key and the volume
+can read them.
+
+### When Telegram revokes a device
+
+TDLib reports `authorizationStateLoggingOut` on confirmed logout. OctoGram
+stops the account, marks cleanup pending, drains local tasks, removes the
+named volume key, unmounts the profile and deletes the encrypted volume.
+The next start resumes interrupted cleanup. For an unnamed directory it
+removes the known TDLib databases, credentials, account pin, media,
+uploads, grants, subscriptions and outbox. Unrelated files and other named
+profiles are preserved. A regular service stop, connection loss or
+initialization error leaves the account intact.
+
+At service startup TDLib can return local identity data before a network exchange. OctoGram calls TDLib’s `getActiveSessions` once and requires the current session before exposing HTTP or delivering queued events. A timeout blocks startup and preserves state. There is no recurring authorization poll.
+
+An offline process can act only once TDLib observes the revocation. Existing
+receiver copies, external secrets, filesystem snapshots and backups are
+outside this operation. Set separate access and retention policies for them.
+Authenticate again with `setup`, then reissue grants and configure receivers.
+TDLib can resynchronize available cloud data. Deleted messages and previously
+discarded event history cannot be recreated.
+
 ## Configuration
 
 The Debian user unit reads optional environment settings from

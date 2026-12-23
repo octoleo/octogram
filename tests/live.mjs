@@ -16,7 +16,12 @@ const signing = randomBytes(32).toString('hex');
 let phase = 'setup';
 const cleanup = new Set();
 const events = [];
-let rejected, retried = false, receiverError = false;
+const verifiedMethods = new Set();
+let rejected, restarted = false, retried = false, receiverError = false;
+const abort = new AbortController();
+const deadline = setTimeout(()=>abort.abort(), 11*60*1000);
+for (const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>abort.abort());
+let cleaning = false;
 const assert = condition => { if (!condition) throw Error('assertion'); };
 function step(name) {
   phase = name;
@@ -24,6 +29,7 @@ function step(name) {
 }
 async function eventually(check) {
   for (let i = 0; i < 60; i++) {
+    abort.signal.throwIfAborted();
     if (receiverError) throw Error('receiver');
     if (await check()) return;
     await wait(500);
@@ -52,6 +58,10 @@ function receiver(req, res) {
           return;
         }
         assert(rejected.id === id && rejected.body === body);
+        if (!restarted) {
+          res.writeHead(503).end();
+          return;
+        }
         retried = true;
       }
       events.push({ path:req.url, ...event });
@@ -87,7 +97,11 @@ class Account {
   }
   async start() {
     this.token = this.grant('client',['--all-chats','--scope',
-      'tdlib:client,chats:create,chats:read,chats:manage,members:manage,messages:read,messages:send,messages:edit,messages:delete,media:read,media:send,media:sign,events:read']);
+      'tdlib:client,chats:create,chats:read,chats:manage,members:manage,messages:read,messages:send,messages:edit,messages:delete,messages:forward,media:read,media:send,media:sign,events:read']);
+    await this.launch();
+  }
+  async launch() {
+    this.url=undefined;
     this.child = spawn(exe,[...this.args,'serve','--listen','127.0.0.1:0'],{stdio:['ignore','ignore','pipe']});
     this.exited = once(this.child, 'exit');
     let log = '';
@@ -107,7 +121,8 @@ class Account {
       body = JSON.stringify(body);
     }
     const response = await fetch(this.url+'/v1'+path,{method,headers,body,
-        redirect:'error',signal:AbortSignal.timeout(135000)});
+        redirect:'error',signal:cleaning ? AbortSignal.timeout(30000) :
+          AbortSignal.any([abort.signal,AbortSignal.timeout(135000)])});
     if (expected !== null) {
       assert(expected.includes(response.status));
       await response.body?.cancel();
@@ -117,13 +132,20 @@ class Account {
     if (response.status === 204) return;
     return response.json();
   }
-  td(method, body = {}) {return this.request('/tdlib/'+method,'POST',body);}
-  async shutdown() {
+  async td(method, body = {}) {
+    const result=await this.request('/tdlib/'+method,'POST',body);
+    verifiedMethods.add(method);
+    return result;
+  }
+  async stop() {
     if (this.child && this.child.exitCode === null) {
       this.child.kill('SIGTERM');
       const kill = setTimeout(() => this.child.kill('SIGKILL'),45000);
       try { await this.exited; } finally { clearTimeout(kill); }
     }
+  }
+  async shutdown() {
+    await this.stop();
     for (const id of this.grants) this.cli(['token','revoke',id]);
   }
 }
@@ -153,12 +175,26 @@ async function lifecycle(a,b,chat,peer,text,webhooks) {
   const msg = await observe(b,peer,text);
   const matching = (e,kind) => e.type===kind && e.chat_id===peer && e.message_ids.includes(msg.id);
   if (webhooks) {
+    await eventually(()=>rejected && events.some(e=>e.path==='/notice' && matching(e,'new'))
+      && events.some(e=>e.path==='/account' && e.update_type==='updateNewMessage'
+        && String(e.update?.message?.id)===msg.id && String(e.update?.message?.chat_id)===peer));
+    await b.stop();
+    assert(JSON.parse(b.cli(['webhook','status'])).pending>0);
+    restarted = true;
+    await b.launch();
     await eventually(() => retried && events.some(e=>matching(e,'new') && e.path==='/notice')
       && events.some(e=>matching(e,'new') && e.path==='/body' && e.message?.text===run)
       && events.some(e=>e.path==='/account' && e.update_type==='updateNewMessage'
         && String(e.update?.message?.id)===msg.id && String(e.update.message.chat_id)===peer));
-    const ids = new Set(events.filter(e=>matching(e,'new')).map(e=>e.event_id));
+    const ids = new Set(events.filter(e=>matching(e,'new') && e.message?.text===run).map(e=>e.event_id));
     assert(ids.size===1);
+    assert(events.some(e=>e.path==='/notice' && ids.has(e.event_id)));
+    const forwarded = await a.request('/chats/'+b.id+'/forwards','POST',{
+      from_chat_id:chat,message_id:receipt.id,silent:true
+    });
+    const removeForward=track(a,b.id,forwarded.id);
+    await observe(b,a.id,run);
+    await removeForward();
   }
   const item = path+'/'+receipt.id;
   assert((await a.request(item)).text===text);
@@ -184,6 +220,44 @@ async function documentTest(a,b,group) {
   assert(response.ok && await response.text()===run);
   await erase();
 }
+async function pollTest(a,b,group) {
+  const url=b.url+'/v1/chats/'+group+'/events';
+  const stream=await fetch(url,{headers:{authorization:'Bearer '+b.token},
+      signal:AbortSignal.any([abort.signal,AbortSignal.timeout(90000)])});
+  assert(stream.ok);
+  const reader=stream.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    const question=run+' poll';
+    const poll = await a.request('/chats/'+group+'/messages','POST',{
+      content:{type:'poll',question,options:['First','Second'],anonymous:true}
+    });
+    const erase=track(a,group,poll.id);
+    const peer=await observe(b,group,question);
+    assert(peer.type==='poll');
+    let buffer='';
+    let received=false;
+    while (!received) {
+      const {value,done}=await reader.read();
+      assert(!done);
+      buffer+=value;
+      const lines=buffer.split('\n');
+      buffer=lines.pop();
+      for(const line of lines.filter(s=>s.startsWith('data:'))) {
+        const update=JSON.parse(line.slice(5));
+        if (update.type==='new' && update.message_ids?.includes(peer.id)) received=true;
+      }
+    }
+    await b.td('setPollAnswer',{chat_id:group,message_id:peer.id,option_ids:[0]});
+    await a.td('stopPoll',{chat_id:group,message_id:poll.id});
+    await eventually(async()=>{
+      const msg=await b.td('getMessage',{chat_id:group,message_id:peer.id});
+      return msg.content?.poll?.is_closed===true;
+    });
+    await erase();
+  } finally {
+    await reader.cancel();
+  }
+}
 async function administration(a,b,channel) {
   const title = run+(channel?'-channel':'-group');
   const created = await a.td('createNewSupergroupChat',{
@@ -200,10 +274,17 @@ async function administration(a,b,channel) {
   await a.request('/chats/'+chat_id,'PATCH',{title:title+' updated'});
   assert((await a.td('getChat',{chat_id})).title===title+' updated');
   await a.td('setChatDescription',{chat_id,description:'Created by OctoGram LiveTest'});
+  if (!channel && created.permissions?.can_change_info) {
+    await a.td('setChatPermissions',{chat_id,permissions:{...created.permissions,can_change_info:false}});
+  }
   const added = await a.td('addChatMember',{chat_id,user_id:Number(b.id),forward_limit:0});
   assert(added.failed_to_add_members.length===0);
   const member = await a.td('getChatMember',{chat_id,member_id:{'@type':'messageSenderUser',user_id:Number(b.id)}});
   assert(member.status['@type']==='chatMemberStatusMember');
+  // Confirm the invitation independently before checking Telegram member rights.
+  await eventually(async()=> (await b.request('/chats?limit=100')).data.some(c=>c.id===String(chat_id)));
+  await b.request('/chats/'+chat_id,'PATCH',{title:title+' unauthorized'},b.token,[400,403]);
+  assert((await a.td('getChat',{chat_id})).title===title+' updated');
   await erase();
 }
 
@@ -226,7 +307,8 @@ async function main() {
   try {
     // Both state directories belong exclusively to these tests.
     b.cli(['webhook','configure'],JSON.stringify([hook('body',{...common,payload:'message'}),
-      hook('notice',common),hook('account',{account_updates:true,payload:'update'})]));
+      hook('notice',common),hook('group',{chat:Number(group),events:common.events}),
+      hook('account',{account_updates:true,payload:'update'})]));
     step('two independent authorizations');
     await a.start(); await b.start();
     for (const user of [a,b]) {
@@ -235,9 +317,21 @@ async function main() {
       assert(Array.isArray(state.updates));
       for (const [id,kind] of [[channel,'channel'],[group,'supergroup']]) {
         assert((await user.request('/chats/'+id)).type===kind);
+        const chat = await user.td('getChat',{chat_id:id});
+        const info = await user.td('getSupergroup',{supergroup_id:chat.type.supergroup_id});
+        assert(!info.usernames?.active_usernames?.length && !info.has_location);
+        assert(info.status['@type']===(user===a?'chatMemberStatusCreator':'chatMemberStatusMember'));
+        if (user===a) {
+          const full=await user.td('getSupergroupFullInfo',{supergroup_id:chat.type.supergroup_id});
+          assert(full.member_count===2 && !full.linked_chat_id);
+        }
         const page=await user.request('/chats/'+id+'/messages?limit=5');
         assert(page.data.length>0);
       }
+    }
+    for(const [from,to] of [[a,b],[b,a]]) {
+      const dm=await from.td('createPrivateChat',{user_id:to.id,force:false});
+      assert(String(dm.id)===to.id);
     }
     step('account and chat authorization boundaries');
     const feed=a.grant('feed',['--chat',channel,'--scope','messages:read']);
@@ -245,7 +339,7 @@ async function main() {
     await a.request('/chats/'+group+'/messages','GET',undefined,feed,[403]);
     await a.request('/tdlib/getMe','POST',{},feed,[403]);
     await b.request('/tdlib/getMe','POST',{},a.token,[401]);
-    await a.request('/chats/'+channel+'/messages','POST',{text:run},feed,[403]);
+    await a.request('/chats/'+channel+'/messages','POST',{},feed,[403]);
     step('channel create, read, edit, delete and signed webhook retry');
     await lifecycle(a,b,channel,channel,run,true);
     step('group and two-way direct messages');
@@ -254,11 +348,14 @@ async function main() {
     await lifecycle(b,a,a.id,b.id,run+' reply',false);
     step('media upload and independent signed download');
     await documentTest(a,b,group);
+    step('group event stream, poll vote, close and removal');
+    await pollTest(a,b,group);
     step('create, rename, invite, verify and delete disposable group and channel');
     await administration(a,b,false);
     await administration(a,b,true);
     assert(!receiverError);
   } finally {
+    cleaning=true;
     for (const erase of [...cleanup].reverse()) {
       try {await erase();} catch {failed=true;}
     }
@@ -271,10 +368,11 @@ async function main() {
     if (failed) console.error('LiveTest cleanup incomplete. Inspect dedicated test accounts.');
     assert(!failed);
   }
+  console.log('Successful bridge calls: '+[...verifiedMethods].sort().join(', '));
   console.log('LiveTest passed');
 }
 main().catch(e=>{
   // Avoid stack traces or CLI stderr, which could contain private data.
   console.error('LiveTest failed during '+phase+(/^HTTP [0-9]{3}$/.test(e.message)?' ('+e.message+')':''));
   process.exitCode=1;
-});
+}).finally(()=>clearTimeout(deadline));

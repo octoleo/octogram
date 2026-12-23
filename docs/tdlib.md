@@ -82,3 +82,23 @@ This installs the Debian package through APT, verifies that TDLib initializes
 a fresh database and refuses unauthenticated startup, runs the token checks,
 purges the package, then tests the standalone archive. It refuses
 to replace an existing OctoGram installation.
+
+## Update the bridge catalog
+
+The checked-in `src/tdlib.schema` contains TDLib declarations under the
+[Boost Software License](../LICENSE_1_0.txt).
+Each line has one OctoGram policy followed by a native declaration.
+`bash scripts/check-schema.sh` regenerates the declaration list from
+the revision in the build script and compares the two. For offline use
+supply the path to a clean `td/generate/scheme/td_api.tl` as the argument.
+When updating TDLib, inspect changed arguments, nested constructors, outputs
+and permissions. Assign a policy to every new declaration. Review the tests
+that assert the release counts. A new function cannot be published merely
+by upgrading the runtime library.
+
+The pinned version defines 1,139 functions and 205 update constructors.
+The bridge admits 559 client and four creation methods to argument validation.
+140 update types qualify for projected account events. Other policies cover
+device operations, administration of credentials, paid operations, tests,
+bot operations and private events. Some operations have dedicated scoped
+REST or CLI interfaces. Use `octogram capabilities` for the complete mapping.

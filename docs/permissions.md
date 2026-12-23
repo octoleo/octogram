@@ -11,7 +11,7 @@ ID returned by `getMe`. Every local and OIDC grant records this ID as
 `account_id`. Each lookup, media recheck and revocation checks the grant
 against the selected account. A missing or mismatched pin prevents access.
 
-Use the same account name for setup, service startup and token management.
+Install [encrypted account support](operations.md#named-encrypted-accounts) first. Use the same account name for setup, service startup and token management.
 For a named account called `work`, run these commands in order.
 
 ```sh
@@ -98,7 +98,7 @@ octogram token create --name maintenance --chat -42 --all-scopes --expires 15m
 ```
 
 **Reserve `--all-chats --all-scopes` for trusted services.** The account's private
-messages, service notifications, groups and channels may be in scope,
+messages, groups and channels may be in scope,
 including chats added later. The combination can expose login messages and
 allow destructive actions. Secret Chats and invalid IDs remain excluded.
 `--all-scopes` records the current standard permissions individually at

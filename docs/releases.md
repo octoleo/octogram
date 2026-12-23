@@ -12,6 +12,8 @@ the tag in advance. GitHub creates it when CI publishes the release.
 
 ## One-time configuration
 
+- Set up [two dedicated Telegram accounts for LiveTest](live-test.md) and the protected `telegram-live` environment before publishing.
+
 - In the `vdm-packages` environment, set the variable `VDM_PACKAGES_USER`
   and secret `VDM_PACKAGES_TOKEN` for a Gitea user with package write access.
   The repository variable `VDM_PACKAGES_URL` defaults to
@@ -38,7 +40,7 @@ the tag in advance. GitHub creates it when CI publishes the release.
 2. Build a non-root Linux amd64 image from the tested Noble package. Run
    `doctor` with the real TDLib, then use a local Telegram fixture to test
    Compose setup, volume persistence, health, authorized reads and revocation.
-   No live Telegram account is involved.
+   These packaging checks use fixtures. Before staging, LiveTest exercises the Noble archive against two real users.
 3. Stage eight files in a GitHub draft at the tested commit. Each Ubuntu suite
    has a Debian package, standalone archive and SHA-256 manifest. Docker has
    a compressed image archive and its own manifest.

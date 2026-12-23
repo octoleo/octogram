@@ -34,6 +34,8 @@ docker run --rm ghcr.io/octoleo/octogram:0.2.1 doctor
 
 ## 2. Connect Telegram
 
+For encrypted profiles, follow [named account setup](docs/operations.md#named-encrypted-accounts) and use the same `--account` on every command. The original unnamed setup below requires a protected volume. [Existing grants without an account ID need to be reissued](docs/permissions.md#choose-the-account-before-issuing-a-grant).
+
 Run all OctoGram commands as the **same ordinary Linux user**. Obtain your own API ID and hash under [Telegram API development tools](https://my.telegram.org/apps). You need an existing Telegram account.
 
 ```bash
@@ -80,7 +82,8 @@ Run `octogram token list` to see grant IDs and `octogram token revoke 1` to revo
 ## Choose the integration
 
 - **Read only.** Use `--chat` once or repeat it. Grant `messages:read` for history and individual posts. Add `media:read` only when the consumer needs the files.
-- **Account-wide access.** Explicit `--all-chats` includes future cloud chats. Permissions still apply independently. `--all-scopes` grants every current API permission, including destructive operations. See the [grant examples and limits](docs/permissions.md).
+- **Account-wide access.** Explicit `--all-chats` includes future cloud chats. Permissions still apply independently. `--all-scopes` includes destructive REST operations. The TDLib bridge requires a separate explicit grant. See the [grant examples and limits](docs/permissions.md).
+- **Build a client.** Discover available TDLib methods with `octogram capabilities`, then use the [account-wide bridge](docs/bridge.md) and [account update subscriptions](docs/webhooks.md#account-wide-subscriptions).
 - **Avoid polling.** Use the existing SSE stream or [configure one or more HTTPS receivers per chat](docs/webhooks.md). Each receiver can get just event IDs or a normalized message, with its own bearer credential or signature.
 - **Publish.** Use [typed messages, buttons, file uploads and albums](docs/publishing.md) or grant separate bot access for callback actions.
 
@@ -111,5 +114,7 @@ bash tests/github.sh
 ```
 
 The CLI test uses a local TDLib fixture. The [native smoke test](docs/tdlib.md) opens the real JSON library without Telegram credentials. See [release instructions](docs/releases.md) for GitHub, VDM APT, GHCR and crates.io.
+
+[LiveTest setup](docs/live-test.md) covers two GitHub-hosted Telegram test users, the release gate and the exact scenarios verified.
 
 OctoGram is licensed under [Apache-2.0](LICENSE). Bundled TDLib uses the [Boost Software License 1.0](https://github.com/tdlib/td/blob/master/LICENSE_1_0.txt).
