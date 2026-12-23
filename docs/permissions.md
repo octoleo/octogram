@@ -1,8 +1,40 @@
 # Choose the smallest grant that works
 
-One OctoGram state directory belongs to one Telegram user. Applications receive
-bearer tokens. They never need that user's Telegram session, database key,
-phone number, API hash or login codes.
+Each OctoGram account has its own Telegram identity, grants and state.
+Applications receive bearer tokens. They never need the user's Telegram
+session, database key, phone number, API hash or login codes.
+
+## Choose the account before issuing a grant
+
+Complete `setup` or `login` first. OctoGram pins the numeric Telegram user
+ID returned by `getMe`. Every local and OIDC grant records this ID as
+`account_id`. Each lookup, media recheck and revocation checks the grant
+against the selected account. A missing or mismatched pin prevents access.
+
+Use the same account name for setup, service startup and token management.
+For a named account called `work`, run these commands in order.
+
+```sh
+octogram --account work setup
+octogram --account work chats
+octogram --account work token list
+```
+
+Use `octogram --account work token create` in place of `octogram token create`
+in the examples below. Omitting `--account` uses the original single-account
+directory. A token is valid only for the selected account, even when both
+accounts can see the same group. Grant IDs are local to each account. An
+OIDC identity needs a separate grant on each account it may access.
+
+**Upgrade notice.** Older releases allowed grants to be created before
+Telegram verified the account. The first opening of the access database
+after verification disables all grants that lack an owner and reports how
+many were disabled. A pin saved later cannot prove who originally owned
+them. Before upgrading, record the required chat IDs, scopes and subjects
+with the old `octogram token list`. Reissue the necessary grants on the
+correct account and replace local bearer tokens in your applications.
+
+## Choose permissions
 
 | Operation | Required permission |
 | --- | --- |
@@ -21,6 +53,8 @@ phone number, API hash or login codes.
 | Rename a group or channel or change its description | `chats:manage` |
 | Remove a ban | `members:manage` |
 | Ban a user | `members:manage` and `messages:delete` |
+| Use permitted account-wide TDLib client methods | `--all-chats` and explicit `tdlib:client` |
+| Create a chat through the TDLib client | `--all-chats`, `tdlib:client` and `chats:create` |
 
 Each operation also checks the target chat against the grant. A token with
 only `messages:read` cannot publish, list chats, download files or open a live
@@ -59,18 +93,19 @@ octogram token create --name two-feeds --chat -42 --chat -1001234567890 \
 octogram token create --name reader --all-chats \
   --scope chats:read,messages:read --expires 1h
 
-# Permit every current API action in one chat for a short maintenance window.
+# Permit all standard chat operations in one chat for a short maintenance window.
 octogram token create --name maintenance --chat -42 --all-scopes --expires 15m
 ```
 
-**Treat `--all-chats --all-scopes` as full API access.** The account's private
+**Reserve `--all-chats --all-scopes` for trusted services.** The account's private
 messages, service notifications, groups and channels may be in scope,
 including chats added later. The combination can expose login messages and
-allow destructive actions. Reserve it for fully trusted applications.
-Secret Chats and invalid IDs remain excluded. `--all-scopes` records the
-current permissions individually when issued. Adding a new permission in a
-future release does not expand existing grants. No API token can configure
-webhooks, administer grants or read the Telegram session.
+allow destructive actions. Secret Chats and invalid IDs remain excluded.
+`--all-scopes` records the current standard permissions individually at
+issuance. It includes `chats:create` only with `--all-chats`. It always
+excludes `tdlib:client`. Future permissions do not expand existing grants.
+No API token can configure webhooks, administer grants or read the Telegram
+session.
 
 `GET /v1/chats` needs `chats:read`. For an all-chats grant it pages through a
 snapshot of TDLib's main and archived lists, up to 10,000 IDs from each,
@@ -78,12 +113,29 @@ with duplicate and unsupported IDs removed. Use `?limit=50&offset=0` and
 pass `next_offset` as the next offset until null. Page sizes range from
 1 to 100 and default to 100. The snapshot may change between requests.
 An explicit chat list still returns its original unpaged response unless
-you provide `limit` or `offset`. An all-chats grant can address a known cloud chat ID directly with the
-relevant scope, even if discovery did not return that ID.
+you provide `limit` or `offset`. An all-chats grant can address a known
+cloud chat ID directly with the relevant scope, even if discovery omitted it.
+
+## Delegate TDLib client access
+
+The TDLib client can perform account-wide reads and changes through its
+permitted methods. Use a separate, short-lived token for a trusted client.
+Keep read-only integrations on the scoped REST endpoints.
+
+```sh
+octogram --account work token create --name client --all-chats \
+  --scope tdlib:client --expires 15m
+```
+
+To allow chat creation as well, specify `--scope tdlib:client,chats:create`.
+Both scopes require `--all-chats`. Grant the individual REST scopes separately
+when a client also uses REST endpoints. With OIDC, the operator's local grant
+and the provider-issued access token must both name `tdlib:client` explicitly.
+Neither `*` nor `tdlib:*` matches it.
 
 ## Review and revoke access
 
-Run `octogram token list` to see grant IDs, scopes and Unix expiry times.
+Run `octogram token list` to see grant IDs, account IDs, scopes and Unix expiry times.
 The `chats` field contains an array of signed IDs or the string `"all"`.
 Use `octogram token revoke 1` to revoke grant number 1. To rotate a secret,
 issue its replacement, switch the consumer and then revoke the old grant.

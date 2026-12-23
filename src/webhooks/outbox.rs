@@ -1,18 +1,19 @@
-//! The queue stores payload bytes, never credentials or destination URLs.
-//! A delivery remains on disk until the receiving service acknowledges it.
-//! A crash between HTTP success and SQLite commit can repeat the same ID.
+//! One SQLite transaction per observed update and subscription scope.
+//! Destination credentials never enter the queue. Receivers must deduplicate
+//! because a process can stop between the HTTP acknowledgement and commit.
 mod transport;
 
-use super::Hook;
+use super::{event_id, expired, short_lived, Hook};
+use crate::{config, read, Telegram};
 use anyhow::{anyhow, ensure, Result};
 use rand::Rng;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -24,20 +25,21 @@ use tokio::{
 pub(super) use transport::validate_url;
 use transport::Outcome;
 
-const MAX_ATTEMPTS: u32 = 8;
 pub(super) const MAX_PAYLOAD: usize = 256 * 1024;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
-const MAX_JOBS: usize = 10_000;
-const PER_HOOK: usize = 1_000;
+const MAX_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_JOBS: usize = 1_000_000;
+const PER_HOOK: usize = 100_000;
 
 struct Job {
     delivery: String,
     body: Vec<u8>,
-    attempts: u32,
+    attempts: u64,
     wait: u64,
+    message: Option<(i64, i64)>,
 }
 
 fn open(root: &Path) -> Result<Connection> {
+    let account = config::account_id(root)?;
     let path = root.join("webhooks.sqlite3");
     let file = fs::OpenOptions::new()
         .create_new(true)
@@ -57,31 +59,50 @@ fn open(root: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     db.execute_batch(
         "PRAGMA secure_delete=ON;
-         CREATE TABLE IF NOT EXISTS jobs (
+         PRAGMA synchronous=FULL;
+         CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), account INTEGER NOT NULL);"
+    )?;
+    db.execute("INSERT OR IGNORE INTO owner VALUES(1,?1)", [account])?;
+    let owner: i64 = db.query_row("SELECT account FROM owner WHERE id=1", [], |row| row.get(0))?;
+    ensure!(account == owner, "Webhook queue belongs to another account");
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS jobs (
              id INTEGER PRIMARY KEY,
              delivery TEXT UNIQUE NOT NULL,
              hook TEXT NOT NULL,
              body BLOB NOT NULL,
              created INTEGER NOT NULL DEFAULT (unixepoch()),
              attempts INTEGER NOT NULL DEFAULT 0,
-             due INTEGER NOT NULL DEFAULT 0
+             due INTEGER NOT NULL DEFAULT 0,
+             gap INTEGER NOT NULL DEFAULT 0,
+             scope INTEGER NOT NULL DEFAULT 0,
+             chat INTEGER, mid INTEGER,
+             CHECK ((chat IS NULL) = (mid IS NULL))
          );
          CREATE INDEX IF NOT EXISTS by_hook ON jobs(hook);
-         CREATE INDEX IF NOT EXISTS by_age ON jobs(created);
+         CREATE INDEX IF NOT EXISTS by_message ON jobs(scope,chat,mid) WHERE mid IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS subscriptions(
+             hook TEXT PRIMARY KEY, pending INTEGER NOT NULL DEFAULT 0
+         );
          CREATE TABLE IF NOT EXISTS totals (
              id INTEGER PRIMARY KEY CHECK (id=1),
              pending INTEGER NOT NULL DEFAULT 0,
              bytes INTEGER NOT NULL DEFAULT 0,
              delivered INTEGER NOT NULL DEFAULT 0,
              failed INTEGER NOT NULL DEFAULT 0,
-             dropped INTEGER NOT NULL DEFAULT 0
+             dropped INTEGER NOT NULL DEFAULT 0,
+             suppressed INTEGER NOT NULL DEFAULT 0,
+             gaps INTEGER NOT NULL DEFAULT 0
          );
          INSERT OR IGNORE INTO totals(id) VALUES(1);
          CREATE TRIGGER IF NOT EXISTS queued AFTER INSERT ON jobs BEGIN
-             UPDATE totals SET pending=pending+1, bytes=bytes+length(new.body);
+             UPDATE totals SET pending=pending+1, bytes=bytes+length(new.body), gaps=gaps+new.gap;
+             INSERT INTO subscriptions(hook,pending) VALUES(new.hook,1)
+                 ON CONFLICT(hook) DO UPDATE SET pending=pending+1;
          END;
          CREATE TRIGGER IF NOT EXISTS removed AFTER DELETE ON jobs BEGIN
              UPDATE totals SET pending=pending-1, bytes=bytes-length(old.body);
+             UPDATE subscriptions SET pending=pending-1 WHERE hook=old.hook;
          END;",
     )?;
     Ok(db)
@@ -91,8 +112,8 @@ pub(super) fn status(root: &Path) -> Result<Value> {
     let mut db = open(root)?;
     let tx = db.transaction()?;
     let mut result = tx.query_row(
-        "SELECT pending, bytes, delivered, failed, dropped, (SELECT min(created) FROM jobs)
-         FROM totals",
+        "SELECT pending, bytes, delivered, failed, dropped, (SELECT created FROM jobs ORDER BY id LIMIT 1),
+          suppressed,gaps FROM totals",
         [],
         |row| {
             Ok(json!({
@@ -102,11 +123,13 @@ pub(super) fn status(root: &Path) -> Result<Value> {
                 "failed":row.get::<_,i64>(3)?,
                 "dropped":row.get::<_,i64>(4)?,
                 "oldest_unix":row.get::<_,Option<i64>>(5)?,
+                "suppressed":row.get::<_,i64>(6)?,
+                "gaps":row.get::<_,i64>(7)?,
             }))
         },
     )?;
     let mut counts = json!({});
-    let mut stmt = tx.prepare("SELECT hook, count(*) FROM jobs GROUP BY hook")?;
+    let mut stmt = tx.prepare("SELECT hook,pending FROM subscriptions WHERE pending>0")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         counts[row.get::<_, String>(0)?] = json!(row.get::<_, i64>(1)?);
@@ -115,55 +138,92 @@ pub(super) fn status(root: &Path) -> Result<Value> {
     Ok(result)
 }
 
-// A config edit must never forward old events to a new recipient, or send
-// queued full messages to a receiver downgraded to event metadata.
-fn reconcile(db: &mut Connection, keys: &[String]) -> Result<()> {
+fn body(mut payload: Value, id: &str) -> Result<Vec<u8>> {
+    payload["event_id"] = json!(id);
+    Ok(serde_json::to_vec(&payload)?)
+}
+
+// Reserve space for a gap marker even at capacity. Coalesce a run of gaps
+// only when a second marker is queued behind the one potentially in flight.
+fn gap(tx: &Transaction<'_>, key: &str, payload: &[u8]) -> Result<()> {
+    tx.execute(
+        "INSERT INTO jobs(delivery,hook,body,gap)
+         SELECT ?1,?2,?3,1 WHERE
+         (SELECT coalesce(sum(gap),0) FROM
+            (SELECT gap FROM jobs WHERE hook=?2 ORDER BY id DESC LIMIT 2))<2",
+        params![event_id(), key, payload],
+    )?;
+    Ok(())
+}
+
+// Changing a recipient or narrowing its policy may never redirect old
+// deliveries. Retain matching rows indefinitely and signal the offline gap.
+fn reconcile(db: &mut Connection, hooks: &[Hook], account: i64) -> Result<()> {
     let tx = db.transaction()?;
     tx.execute("CREATE TEMP TABLE active(hook TEXT PRIMARY KEY)", [])?;
-    for key in keys {
-        tx.execute("INSERT INTO active VALUES(?1)", [key])?;
+    let id = event_id();
+    for hook in hooks {
+        let key = hook.key();
+        tx.execute("INSERT INTO active VALUES(?1)", [&key])?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO subscriptions(hook) VALUES(?1)",
+            [&key],
+        )? == 0
+        {
+            gap(&tx, &key, &body(hook.resync(account, "restart"), &id)?)?;
+        }
     }
     let n = tx.execute(
-        "DELETE FROM jobs WHERE hook NOT IN (SELECT hook FROM active)
-         OR created<=unixepoch()-86400",
+        "DELETE FROM jobs WHERE hook NOT IN (SELECT hook FROM active)",
         [],
     )?;
-    tx.execute("UPDATE totals SET dropped=dropped+?1", [n])?;
+    tx.execute(
+        "DELETE FROM subscriptions WHERE hook NOT IN (SELECT hook FROM active)",
+        [],
+    )?;
+    tx.execute("UPDATE totals SET suppressed=suppressed+?1", [n])?;
     tx.execute("DROP TABLE active", [])?;
     tx.commit()?;
     Ok(())
 }
 
-fn put(db: &mut Connection, key: &str, body: &[u8]) -> Result<()> {
-    let tx = db.transaction()?;
-    let n = if body.len() > MAX_PAYLOAD {
-        0
-    } else {
-        let delivery = format!("{:032x}", rand::random::<u128>());
-        tx.execute(
-            "INSERT INTO jobs(delivery,hook,body)
-             SELECT ?1,?2,?3 FROM totals WHERE pending<?4 AND bytes+length(?3)<=?5
-             AND (SELECT count(*) FROM jobs WHERE hook=?2)<?6",
-            params![delivery, key, body, MAX_JOBS, MAX_BYTES, PER_HOOK],
-        )?
-    };
-    if n == 0 {
+struct Record {
+    key: String,
+    payload: Vec<u8>,
+    overflow: Vec<u8>,
+    message: Option<(i64, i64)>,
+}
+
+fn put(tx: &Transaction<'_>, scope: i64, item: &Record) -> Result<()> {
+    let (chat, mid) = item.message.unzip();
+    let inserted = item.payload.len() <= MAX_PAYLOAD
+        && tx.execute(
+            "INSERT INTO jobs(delivery,hook,body,scope,chat,mid)
+         SELECT ?1,?2,?3,?4,?5,?6 FROM totals WHERE pending<?7 AND bytes+length(?3)<=?8
+          AND coalesce((SELECT pending FROM subscriptions WHERE hook=?2),0)<?9",
+            params![
+                event_id(),
+                item.key,
+                item.payload,
+                scope,
+                chat,
+                mid,
+                MAX_JOBS,
+                MAX_BYTES,
+                PER_HOOK
+            ],
+        )? == 1;
+    if !inserted {
         tx.execute("UPDATE totals SET dropped=dropped+1", [])?;
+        gap(tx, &item.key, &item.overflow)?;
     }
-    tx.commit()?;
-    ensure!(n == 1, "Webhook queue or payload limit reached");
     Ok(())
 }
 
 fn next(db: &mut Connection, key: &str) -> Result<Option<Job>> {
-    let tx = db.transaction()?;
-    let expired = tx.execute("DELETE FROM jobs WHERE created<=unixepoch()-86400", [])?;
-    if expired > 0 {
-        tx.execute("UPDATE totals SET dropped=dropped+?1", [expired])?;
-    }
-    let job = tx
+    Ok(db
         .query_row(
-            "SELECT delivery, body, attempts, max(0, due-unixepoch())
+            "SELECT delivery,body,attempts,max(0,due-unixepoch()),chat,mid
          FROM jobs WHERE hook=?1 ORDER BY id LIMIT 1",
             [key],
             |row| {
@@ -172,52 +232,71 @@ fn next(db: &mut Connection, key: &str) -> Result<Option<Job>> {
                     body: row.get(1)?,
                     attempts: row.get(2)?,
                     wait: row.get(3)?,
+                    message: row.get::<_, Option<i64>>(4)?.zip(row.get(5)?),
                 })
             },
         )
-        .optional()?;
-    tx.commit()?;
-    Ok(job)
+        .optional()?)
 }
 
 fn finish(db: &mut Connection, job: &Job, outcome: Outcome) -> Result<()> {
     let tx = db.transaction()?;
     match outcome {
-        Outcome::Retry(after) if job.attempts + 1 < MAX_ATTEMPTS => {
-            let base = 2_u64 << job.attempts;
+        Outcome::Retry(_) | Outcome::Failed => {
+            let base = 2_u64 << job.attempts.min(10);
             let delay = base + rand::thread_rng().gen_range(0..=base / 2);
-            tx.execute(
-                "UPDATE jobs SET attempts=attempts+1, due=unixepoch()+?1 WHERE delivery=?2",
-                params![delay.max(after.min(3600)), job.delivery],
+            let after = match outcome {
+                Outcome::Retry(n) => n.min(3600),
+                _ => 900, // Configuration or policy failure. Hold FIFO until fixed.
+            };
+            let n = tx.execute(
+                "UPDATE jobs SET attempts=attempts+1,due=unixepoch()+?1 WHERE delivery=?2",
+                params![delay.max(after), job.delivery],
             )?;
-        }
-        _ => {
-            let n = tx.execute("DELETE FROM jobs WHERE delivery=?1", [&job.delivery])?;
-            let success = outcome == Outcome::Delivered;
             if n > 0 {
-                tx.execute(
-                    "UPDATE totals SET delivered=delivered+?1, failed=failed+?2",
-                    params![success, !success],
-                )?;
-                if !success {
-                    eprintln!("Webhook delivery {} failed", job.delivery);
+                tx.execute("UPDATE totals SET failed=failed+1", [])?;
+                if (job.attempts + 1).is_power_of_two() {
+                    eprintln!(
+                        "Webhook delivery {} remains pending after {} attempts",
+                        job.delivery,
+                        job.attempts + 1
+                    );
                 }
             }
         }
+        Outcome::Delivered | Outcome::Suppress => {
+            let n = tx.execute("DELETE FROM jobs WHERE delivery=?1", [&job.delivery])?;
+            if n > 0 {
+                let success = outcome == Outcome::Delivered;
+                tx.execute(
+                    "UPDATE totals SET delivered=delivered+?1,suppressed=suppressed+?2",
+                    params![success, !success],
+                )?;
+            }
+        }
+        Outcome::Paused => {}
     }
     tx.commit()?;
     Ok(())
 }
-
 #[derive(Clone)]
-struct Queue(Arc<Mutex<Connection>>);
+struct Queue {
+    db: Arc<Mutex<Connection>>,
+    socket: PathBuf,
+}
 
 impl Queue {
+    fn new(root: &Path, db: Connection) -> Self {
+        Self {
+            db: Arc::new(Mutex::new(db)),
+            socket: root.join("receiver.sock"),
+        }
+    }
     async fn run<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let shared = self.0.clone();
+        let shared = self.db.clone();
         spawn_blocking(move || {
             let mut db = shared
                 .lock()
@@ -227,27 +306,80 @@ impl Queue {
         .await?
     }
 
-    async fn work(&self, hook: &Hook, wake: &Notify, limit: &Semaphore) -> Result<()> {
+    async fn pending(&self, delivery: &str) -> Result<bool> {
+        let id = delivery.to_owned();
+        self.run(move |db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE delivery=?1)",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    async fn work(
+        &self,
+        hook: &Hook,
+        wake: &Notify,
+        limit: &Semaphore,
+        td: &dyn Telegram,
+    ) -> Result<()> {
         let key = hook.key();
         loop {
+            if !td.is_ready() {
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            }
             let id = key.clone();
             let Some(job) = self.run(move |db| next(db, &id)).await? else {
                 wake.notified().await;
                 continue;
             };
             if job.wait > 0 {
-                sleep(Duration::from_secs(job.wait.min(3600))).await;
+                tokio::select! {
+                    _=sleep(Duration::from_secs(job.wait.min(3600)))=>{},
+                    _=wake.notified()=>{},
+                }
                 continue;
             }
             let permit = limit.acquire().await?;
-            let outcome = transport::send(hook, &job).await;
+            let outcome = self.dispatch(td, hook, &job).await;
             drop(permit);
-            self.run(move |db| finish(db, &job, outcome)).await?;
+            if outcome != Outcome::Paused {
+                self.run(move |db| finish(db, &job, outcome)).await?;
+            }
         }
+    }
+
+    async fn dispatch(&self, td: &dyn Telegram, hook: &Hook, job: &Job) -> Outcome {
+        if !td.is_ready() {
+            return Outcome::Paused;
+        }
+        // Revalidate content even on the first attempt. The queue may have
+        // survived a restart, loss of membership or missed TDLib deletions.
+        if let Some((chat, mid)) = job.message {
+            let current =
+                tokio::time::timeout(Duration::from_secs(5), read::raw_message(td, chat, mid))
+                    .await;
+            match current {
+                Ok(Ok(raw)) if !read::restricted(&raw) && !short_lived(&raw) => {}
+                Ok(
+                    Ok(_)
+                    | Err(crate::Error::NotFound | crate::Error::Forbidden | crate::Error::Invalid),
+                ) => return Outcome::Suppress,
+                _ => return Outcome::Retry(0),
+            }
+        }
+        if !td.is_ready() {
+            return Outcome::Paused;
+        }
+        transport::send(hook, job, self, td).await
     }
 }
 
 pub(super) struct Outbox {
+    pub(super) account: i64,
     queue: Queue,
     signals: HashMap<String, Arc<Notify>>,
     // Dropping the JoinSet aborts workers, leaving pending rows for restart.
@@ -255,16 +387,14 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
-    pub(super) async fn start(root: &Path, hooks: &[Hook]) -> Result<Self> {
-        for hook in hooks {
-            validate_url(&hook.url)?;
-        }
-        let keys: Vec<_> = hooks.iter().map(Hook::key).collect();
+    pub(super) async fn start(root: &Path, hooks: &[Hook], td: Arc<dyn Telegram>) -> Result<Self> {
+        let account = config::account_id(root)?;
         let root = root.to_owned();
+        let subscriptions = hooks.to_vec();
         let queue = spawn_blocking(move || -> Result<Queue> {
             let mut db = open(&root)?;
-            reconcile(&mut db, &keys)?;
-            Ok(Queue(Arc::new(Mutex::new(db))))
+            reconcile(&mut db, &subscriptions, account)?;
+            Ok(Queue::new(&root, db))
         })
         .await??;
         let mut workers = JoinSet::new();
@@ -276,9 +406,10 @@ impl Outbox {
             signals.insert(hook.key(), wake.clone());
             let queue = queue.clone();
             let limit = limit.clone();
+            let td = td.clone();
             workers.spawn(async move {
                 loop {
-                    if queue.work(&hook, &wake, &limit).await.is_err() {
+                    if queue.work(&hook, &wake, &limit, td.as_ref()).await.is_err() {
                         eprintln!("Webhook queue unavailable. Retrying in five seconds.");
                         sleep(Duration::from_secs(5)).await;
                     }
@@ -286,30 +417,154 @@ impl Outbox {
             });
         }
         Ok(Self {
+            account,
             queue,
             signals,
             _workers: workers,
         })
     }
 
-    pub(super) async fn enqueue(&self, hook: &Hook, payload: Vec<u8>) -> Result<()> {
-        let key = hook.key();
-        let signal = self
-            .signals
-            .get(&key)
-            .ok_or_else(|| anyhow!("Unknown webhook"))?;
-        self.queue.run(move |db| put(db, &key, &payload)).await?;
-        signal.notify_one();
+    pub(super) async fn gap(&self, hooks: &[Hook], reason: &str) -> Result<()> {
+        let id = event_id();
+        let mut markers = Vec::new();
+        for hook in hooks {
+            markers.push((hook.key(), body(hook.resync(self.account, reason), &id)?));
+        }
+        self.queue
+            .run(move |db| {
+                let tx = db.transaction()?;
+                for (key, bytes) in markers {
+                    gap(&tx, &key, &bytes)?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        for hook in hooks {
+            self.signals[&hook.key()].notify_one();
+        }
         Ok(())
+    }
+
+    pub(super) async fn persist(
+        &self,
+        chat: Option<i64>,
+        items: Vec<(&Hook, Value)>,
+        id: &str,
+        raw: &Value,
+    ) -> Result<()> {
+        let purge = invalidated(raw);
+        if items.is_empty() && purge.is_empty() {
+            return Ok(());
+        }
+        let scope = chat.unwrap_or(0);
+        let mut records = Vec::with_capacity(items.len());
+        let mut signals = Vec::with_capacity(items.len());
+        for (hook, payload) in items {
+            ensure!(
+                hook.chat == chat && hook.account_updates == chat.is_none(),
+                "Webhook scope mismatch"
+            );
+            let key = hook.key();
+            let signal = self
+                .signals
+                .get(&key)
+                .ok_or_else(|| anyhow!("Unknown webhook"))?;
+            let message = reference(&payload, raw)?;
+            records.push(Record {
+                key,
+                payload: body(payload, id)?,
+                message,
+                overflow: body(hook.resync(self.account, "capacity"), id)?,
+            });
+            signals.push(signal);
+        }
+        let removed = self
+            .queue
+            .run(move |db| {
+                let tx = db.transaction()?;
+                let mut removed = 0;
+                for (origin, mid) in purge {
+                    removed += tx.execute(
+                        "DELETE FROM jobs WHERE scope=?1 AND chat=?2 AND mid=?3",
+                        params![scope, origin, mid],
+                    )?;
+                }
+                if removed > 0 {
+                    tx.execute("UPDATE totals SET suppressed=suppressed+?1", [removed])?;
+                }
+                for record in records {
+                    put(&tx, scope, &record)?;
+                }
+                tx.commit()?;
+                Ok(removed)
+            })
+            .await?;
+        if removed > 0 {
+            for signal in self.signals.values() {
+                signal.notify_one();
+            }
+        } else {
+            for signal in signals {
+                signal.notify_one();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn reference(payload: &Value, raw: &Value) -> Result<Option<(i64, i64)>> {
+    let pair = if payload["message"].is_object() && payload["message"]["type"] != "restricted" {
+        let value = &payload["message"];
+        value["chat_id"]
+            .as_str()
+            .and_then(|id| id.parse::<i64>().ok())
+            .zip(value["id"].as_str().and_then(|id| id.parse::<i64>().ok()))
+    } else if payload["update"]["message"].is_object() && raw["@type"] == "updateNewMessage" {
+        raw["message"]["chat_id"]
+            .as_i64()
+            .zip(raw["message"]["id"].as_i64())
+    } else {
+        return Ok(None);
+    };
+    let (chat, mid) = pair.ok_or_else(|| anyhow!("Missing webhook message identity"))?;
+    ensure!(
+        crate::access::valid_chat(chat) && mid > 0,
+        "Invalid webhook message identity"
+    );
+    Ok(Some((chat, mid)))
+}
+
+fn invalidated(raw: &Value) -> Vec<(i64, i64)> {
+    let Some(chat) = raw["chat_id"].as_i64() else {
+        return vec![];
+    };
+    match raw["@type"].as_str() {
+        Some("updateDeleteMessages") if raw["from_cache"] == false => raw["message_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .map(|mid| (chat, mid))
+            .collect(),
+        Some("updateMessageContent") if expired(&raw["new_content"]) => raw["message_id"]
+            .as_i64()
+            .map(|id| (chat, id))
+            .into_iter()
+            .collect(),
+        _ => vec![],
     }
 }
 
 #[cfg(test)]
 impl Outbox {
-    /// Inspect real queue rows before any network worker consumes them.
     pub(super) fn offline(root: &Path, hooks: &[Hook]) -> Result<Self> {
+        let account = config::account_id(root)?;
+        let mut db = open(root)?;
+        reconcile(&mut db, hooks, account)?;
         Ok(Self {
-            queue: Queue(Arc::new(Mutex::new(open(root)?))),
+            account,
+            queue: Queue::new(root, db),
             signals: hooks
                 .iter()
                 .map(|h| (h.key(), Arc::new(Notify::new())))
@@ -320,112 +575,4 @@ impl Outbox {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn retry_survives_restart_in_order_without_blocking_a_second_consumer() -> Result<()> {
-        let dir = tempdir()?;
-        let root = dir.path();
-        let mut db = open(root)?;
-        put(&mut db, "a", b"one")?;
-        put(&mut db, "b", b"one")?;
-        put(&mut db, "a", b"two")?;
-        let first = next(&mut db, "a")?.unwrap();
-        finish(&mut db, &first, Outcome::Retry(u64::MAX))?;
-        drop(db);
-
-        let mut db = open(root)?;
-        reconcile(&mut db, &["a".into(), "b".into()])?;
-        let retry = next(&mut db, "a")?.unwrap();
-        assert_eq!(retry.delivery, first.delivery);
-        assert_eq!(retry.body, first.body);
-        assert_eq!(retry.attempts, 1);
-        assert!((1..=3600).contains(&retry.wait));
-        let other = next(&mut db, "b")?.unwrap();
-        assert_ne!(other.delivery, first.delivery);
-        assert_eq!(other.wait, 0);
-        finish(&mut db, &other, Outcome::Delivered)?;
-        let info = status(root)?;
-        assert_eq!(info["pending"], 2);
-        assert_eq!(info["pending_bytes"], 6);
-        assert_eq!(info["pending_by_hook"], json!({"a":2}));
-        assert_eq!(info["delivered"], 1);
-        finish(&mut db, &retry, Outcome::Delivered)?;
-        assert_eq!(next(&mut db, "a")?.unwrap().body, b"two");
-        Ok(())
-    }
-
-    #[test]
-    fn exhausted_and_permanent_failures_leave_the_queue() -> Result<()> {
-        let dir = tempdir()?;
-        let mut db = open(dir.path())?;
-        put(&mut db, "a", b"one")?;
-        for attempt in 0..MAX_ATTEMPTS {
-            let job = next(&mut db, "a")?.unwrap();
-            assert_eq!(job.attempts, attempt);
-            finish(&mut db, &job, Outcome::Retry(0))?;
-        }
-        assert!(next(&mut db, "a")?.is_none());
-        put(&mut db, "a", b"two")?;
-        let rejected = next(&mut db, "a")?.unwrap();
-        finish(&mut db, &rejected, Outcome::Failed)?;
-        let info = status(dir.path())?;
-        assert_eq!(info["failed"], 2);
-        assert_eq!(info["pending"], 0);
-        assert_eq!(info["pending_bytes"], 0);
-        assert_eq!(info["oldest_unix"], Value::Null);
-        Ok(())
-    }
-
-    #[test]
-    fn oversized_expired_and_reconfigured_jobs_are_counted_and_never_replayed() -> Result<()> {
-        let dir = tempdir()?;
-        let mut db = open(dir.path())?;
-        assert!(put(&mut db, "a", &vec![0; MAX_PAYLOAD + 1]).is_err());
-        put(&mut db, "a", b"expired")?;
-        db.execute("UPDATE jobs SET created=unixepoch()-86401", [])?;
-        put(&mut db, "old", b"private")?;
-        put(&mut db, "a", b"live")?;
-        reconcile(&mut db, &["a".into(), "replacement".into()])?;
-        assert!(next(&mut db, "old")?.is_none());
-        assert!(next(&mut db, "replacement")?.is_none());
-        assert_eq!(next(&mut db, "a")?.unwrap().body, b"live");
-        let info = status(dir.path())?;
-        assert_eq!(info["dropped"], 3);
-        assert_eq!(info["pending_bytes"], 4);
-        reconcile(&mut db, &[])?;
-        assert_eq!(status(dir.path())?["pending"], 0);
-        Ok(())
-    }
-
-    #[test]
-    fn full_destination_queue_preserves_capacity_for_other_hooks() -> Result<()> {
-        let dir = tempdir()?;
-        let mut db = open(dir.path())?;
-        db.execute(
-            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?1)
-             INSERT INTO jobs(delivery,hook,body) SELECT i,'a',x'00' FROM seq",
-            [PER_HOOK],
-        )?;
-        assert!(put(&mut db, "a", b"rejected").is_err());
-        put(&mut db, "b", b"ok")?;
-        let info = status(dir.path())?;
-        assert_eq!(info["dropped"], 1);
-        assert_eq!(info["pending"], PER_HOOK + 1);
-        Ok(())
-    }
-
-    #[test]
-    fn requires_private_storage() -> Result<()> {
-        let dir = tempdir()?;
-        drop(open(dir.path())?);
-        let path = dir.path().join("webhooks.sqlite3");
-        let mode = path.metadata()?.permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
-        assert!(open(dir.path()).is_err());
-        Ok(())
-    }
-}
+mod tests;

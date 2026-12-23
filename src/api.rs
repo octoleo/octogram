@@ -95,6 +95,7 @@ type Data = Result<Json<Value>, Error>;
 
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
+        .route("/tdlib/{method}", post(crate::bridge::invoke))
         .route("/chats", get(chats))
         .route("/chats/{id}", get(chat).patch(settings))
         .route("/chats/{id}/members/{user}", patch(member))

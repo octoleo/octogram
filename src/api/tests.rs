@@ -76,6 +76,7 @@ struct Fixture {
 impl Fixture {
     fn new(scopes: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        crate::config::pin_account(dir.path(), 7).unwrap();
         let store = Store::open(dir.path()).unwrap();
         let expires = SystemTime::now()
             .duration_since(UNIX_EPOCH)

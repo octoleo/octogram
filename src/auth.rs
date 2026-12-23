@@ -60,6 +60,14 @@ pub(crate) async fn authenticate(
 }
 
 impl Grant {
+    /// Account-wide actions cannot be delegated to a list of chat IDs.
+    pub fn require_all(&self, scopes: &[&str]) -> Result<(), Error> {
+        if self.chats != Chats::All || !self.has(scopes) {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+
     pub fn require(&self, id: i64, scopes: &[&str]) -> Result<(), Error> {
         if !valid_chat(id)
             || matches!(&self.chats, Chats::Selected(ids) if !ids.contains(&id))

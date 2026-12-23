@@ -153,6 +153,7 @@ impl Native {
 }
 
 struct Dispatch {
+    logout: OnceLock<Arc<crate::storage::Revocation>>,
     auth: watch::Sender<String>,
     updates: broadcast::Sender<Value>,
     closing: AtomicBool,
@@ -163,6 +164,7 @@ struct Dispatch {
 impl Dispatch {
     fn new() -> Self {
         Self {
+            logout: OnceLock::new(),
             auth: watch::channel(String::new()).0,
             updates: broadcast::channel(256).0,
             closing: AtomicBool::new(false),
@@ -210,6 +212,12 @@ impl Dispatch {
                 .as_str()
                 .unwrap_or_default();
             closed = state == CLOSED;
+            if state == "authorizationStateLoggingOut" {
+                self.closing.store(true, Ordering::Release);
+                if let Some(logout) = self.logout.get() {
+                    logout.record();
+                }
+            }
             if matches!(
                 state,
                 "authorizationStateLoggingOut" | "authorizationStateClosing" | CLOSED
@@ -284,9 +292,11 @@ impl Td {
         dir: &Path,
         credentials: crate::config::Credentials,
         interactive: bool,
+        logout: Arc<crate::storage::Revocation>,
     ) -> Result<Self> {
         let parameters = parameters(dir, credentials)?;
         let td = Self::open()?;
+        let _ = td.dispatch.logout.set(logout);
         let states = td.dispatch.auth.subscribe();
         if let Err(error) = td.login(states, parameters, interactive).await {
             td.close().await;
@@ -354,6 +364,18 @@ impl Td {
     pub fn is_ready(&self) -> bool {
         !self.dispatch.closing.load(Ordering::Acquire)
             && self.dispatch.auth.borrow().as_str() == READY
+    }
+
+    pub async fn lost_authorization(&self) {
+        let mut auth = self.dispatch.auth.subscribe();
+        let _ = auth
+            .wait_for(|_| {
+                self.dispatch
+                    .logout
+                    .get()
+                    .is_some_and(|logout| logout.lost())
+            })
+            .await;
     }
 
     fn begin_close(&self) {

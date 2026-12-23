@@ -5,6 +5,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      live_test:
+        description: Run LiveTest against both dedicated Telegram accounts on GitHub
+        type: boolean
+        default: false
       publish:
         description: Publish or resume GitHub, VDM APT, GHCR and crates.io from main
         type: boolean
@@ -38,11 +42,18 @@ jobs:
           rustup component add rustfmt clippy
       - name: Exercise local and provider access, TDLib mappings and REST routes
         run: |
+          bash scripts/check-schema.sh
+          bash -n scripts/live-setup.sh
+          bash -n scripts/live-github.sh
+          node --check tests/live.mjs
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo build --locked
           bash tests/cli.sh
+          bash tests/storage.sh
+          sudo apt-get install -y gocryptfs
+          bash tests/storage.sh --encrypted
           bash tests/apt.sh
           bash tests/github.sh
           php -l examples/feed.php
@@ -185,10 +196,18 @@ jobs:
           echo "Publishing OctoGram $version to GitHub, VDM APT, GHCR and crates.io." >> "$GITHUB_STEP_SUMMARY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+  live_test:
+    name: LiveTest
+    needs: [container, release_plan]
+    if: >-
+      !cancelled() && github.repository == 'octoleo/octogram' && needs.container.result == 'success' &&
+      (needs.release_plan.outputs.version != '' || (github.event_name == 'workflow_dispatch' && inputs.live_test))
+    uses: ./.github/workflows/live-test.yml
+
   publish_vdm:
     name: Stage the tested release and publish to VDM
-    needs: release_plan
-    if: needs.release_plan.outputs.version != ''
+    needs: [release_plan, live_test]
+    if: needs.release_plan.outputs.version != '' && needs.live_test.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: vdm-packages

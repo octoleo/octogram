@@ -123,14 +123,30 @@ pub fn credentials(root: &Path, setup: bool) -> Result<Credentials> {
     );
     Ok(Credentials { api_id, hash, key })
 }
+
+/// Read the identity saved only after getMe verified the Telegram user.
+/// A directory name, supplied phone number or grant cannot establish identity.
+pub fn account_id(root: &Path) -> Result<i64> {
+    let value = read_private(&root.join("account"))?
+        .context("No verified Telegram account. Run octogram setup or login first.")?;
+    let id = value
+        .parse::<i64>()
+        .context("Invalid Telegram account pin")?;
+    ensure!(
+        (1..=1_099_511_627_775).contains(&id) && value == id.to_string(),
+        "Invalid Telegram account pin"
+    );
+    Ok(id)
+}
+
 /// Keeping old grants while switching accounts could expose a different
 /// conversation under the same numeric Telegram chat ID.
 pub fn pin_account(root: &Path, id: i64) -> Result<()> {
-    ensure!(id > 0, "Invalid account");
-    if let Some(existing) = read_private(&root.join("account"))? {
+    ensure!((1..=1_099_511_627_775).contains(&id), "Invalid account");
+    if root.join("account").try_exists()? {
         ensure!(
-            existing == id.to_string(),
-            "This state directory is bound to another Telegram user. Select a new --state-dir."
+            account_id(root)? == id,
+            "This state directory is bound to another Telegram user. Select a different account."
         );
     } else {
         save_new(root, "account", id.to_string().as_bytes())?;
@@ -145,10 +161,32 @@ mod tests {
     fn rejects_account_switch_and_public_directories() {
         let tmp = tempfile::tempdir().unwrap();
         let root = private_dir(Some(tmp.path().join("state"))).unwrap();
+        assert!(account_id(&root).is_err());
         pin_account(&root, 42).unwrap();
+        assert_eq!(account_id(&root).unwrap(), 42);
         pin_account(&root, 42).unwrap();
         assert!(pin_account(&root, 43).is_err());
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(private_dir(Some(root)).is_err());
+    }
+
+    #[test]
+    fn only_canonical_private_user_pins_are_accepted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("account");
+        pin_account(root, 7)?;
+        for invalid in ["", "0", "-7", "+7", "07", "7\n", "1099511627776"] {
+            fs::write(&path, invalid)?;
+            assert!(account_id(root).is_err(), "{invalid:?}");
+        }
+        fs::write(&path, "7")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        assert!(account_id(root).is_err());
+        fs::remove_file(&path)?;
+        save_new(root, "other", b"7")?;
+        std::os::unix::fs::symlink(root.join("other"), &path)?;
+        assert!(account_id(root).is_err());
+        Ok(())
     }
 }

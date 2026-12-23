@@ -1,6 +1,6 @@
 //! Operator-managed subscriptions. No HTTP grant can register a destination,
 //! select a different chat, obtain a secret or subscribe to raw TDLib updates.
-use crate::{access, config, events, read, Telegram};
+use crate::{access, bridge, config, events, read, Telegram};
 use anyhow::{ensure, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
-    io::{Read, Write},
+    io::Read,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -36,26 +36,35 @@ enum Payload {
     #[default]
     Event,
     Message,
+    Update,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Hook {
     name: String,
-    chat: i64,
+    chat: Option<i64>,
+    #[serde(default)]
+    account_updates: bool,
     url: String,
     #[serde(default)]
     payload: Payload,
-    #[serde(default = "new_only")]
-    events: Vec<String>,
+    events: Option<Vec<String>>,
     #[serde(default)]
     include_outgoing: bool,
     bearer: Option<String>,
     secret: Option<String>,
 }
 
-fn new_only() -> Vec<String> {
-    vec!["new".into()]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Subscriptions {
+    account_id: i64,
+    hooks: Vec<Hook>,
+}
+
+fn event_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
 }
 
 impl Hook {
@@ -65,6 +74,7 @@ impl Hook {
         let identity = json!([
             self.name,
             self.chat,
+            self.account_updates,
             self.url,
             self.payload,
             self.events,
@@ -76,9 +86,19 @@ impl Hook {
     }
 
     fn summary(&self) -> Value {
-        json!({"name":self.name,"chat":self.chat.to_string(),"events":self.events,
+        json!({"name":self.name,"chat":self.chat.map(|id|id.to_string()),"events":self.events,
+            "account_updates":self.account_updates,
             "payload":self.payload,"include_outgoing":self.include_outgoing,
             "bearer_auth":self.bearer.is_some(),"signed":self.secret.is_some(),"key":self.key()})
+    }
+
+    fn resync(&self, account: i64, reason: &str) -> Value {
+        match self.chat {
+            Some(id) => {
+                json!({"type":"resync","chat_id":id.to_string(),"message_ids":[], "reason":reason})
+            }
+            None => json!({"type":"resync","account_id":account.to_string(), "reason":reason}),
+        }
     }
 }
 
@@ -87,16 +107,20 @@ fn parse(input: &[u8]) -> Result<Vec<Hook>> {
         input.len() <= MAX_CONFIG,
         "Webhook configuration exceeds 1 MiB"
     );
-    let hooks: Vec<Hook> = serde_json::from_slice(input).map_err(|e| {
+    let hooks = serde_json::from_slice(input).map_err(|e| {
         anyhow::anyhow!(
             "Invalid webhook JSON at line {}, column {}",
             e.line(),
             e.column()
         )
     })?;
+    validate(hooks)
+}
+
+fn validate(mut hooks: Vec<Hook>) -> Result<Vec<Hook>> {
     ensure!(hooks.len() <= 64, "At most 64 webhook subscriptions");
     let mut names = HashSet::new();
-    for hook in &hooks {
+    for hook in &mut hooks {
         ensure!(
             (1..=64).contains(&hook.name.len())
                 && hook
@@ -106,23 +130,40 @@ fn parse(input: &[u8]) -> Result<Vec<Hook>> {
                 && names.insert(&hook.name),
             "Expected unique webhook names using letters, numbers, '.', '_' or '-'"
         );
-        ensure!(
-            access::valid_chat(hook.chat),
-            "Invalid cloud chat for {}",
-            hook.name
-        );
-        ensure!(
-            (1..=3).contains(&hook.events.len())
-                && hook
-                    .events
-                    .iter()
-                    .all(|s| matches!(s.as_str(), "new" | "edited" | "deleted"))
-                && hook.events.iter().collect::<HashSet<_>>().len() == hook.events.len(),
-            "Invalid or duplicate webhook event for {}",
-            hook.name
-        );
+        match (hook.chat, hook.account_updates) {
+            (Some(chat), false) => {
+                ensure!(
+                    access::valid_chat(chat) && !service_chat(chat),
+                    "Invalid webhook chat for {}",
+                    hook.name
+                );
+                ensure!(
+                    hook.payload != Payload::Update,
+                    "Update payload requires account_updates"
+                );
+                let events = hook.events.get_or_insert_with(|| vec!["new".into()]);
+                ensure!(
+                    (1..=3).contains(&events.len())
+                        && events
+                            .iter()
+                            .all(|s| matches!(s.as_str(), "new" | "edited" | "deleted"))
+                        && events.iter().collect::<HashSet<_>>().len() == events.len(),
+                    "Invalid or duplicate webhook event for {}",
+                    hook.name
+                );
+            }
+            (None, true) => {
+                ensure!(
+                    hook.events.is_none()
+                        && !hook.include_outgoing
+                        && hook.payload != Payload::Message,
+                    "Chat event filters and message payloads cannot be used with account_updates"
+                );
+            }
+            _ => anyhow::bail!("Select exactly one chat or account_updates=true"),
+        }
         ensure!(hook.url.len() <= 4096, "Webhook URL too long");
-        outbox::validate_url(&hook.url)?;
+        outbox::validate_url(&hook.url, hook.secret.is_some())?;
         if let Some(token) = &hook.bearer {
             ensure!(
                 (1..=4096).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_graphic()),
@@ -140,15 +181,25 @@ fn parse(input: &[u8]) -> Result<Vec<Hook>> {
 }
 
 fn load(root: &Path) -> Result<Vec<Hook>> {
-    config::read_private(&root.join(FILE))?
-        .map(|s| parse(s.as_bytes()))
-        .unwrap_or_else(|| Ok(vec![]))
+    let Some(data) = config::read_private(&root.join(FILE))? else {
+        return Ok(vec![]);
+    };
+    let stored: Subscriptions = serde_json::from_str(&data)
+        .map_err(|_| anyhow::anyhow!("Invalid saved webhook configuration"))?;
+    ensure!(
+        stored.account_id == config::account_id(root)?,
+        "Webhook configuration belongs to another account"
+    );
+    validate(stored.hooks)
 }
 
 fn configure(root: &Path, input: &[u8]) -> Result<()> {
-    parse(input)?;
+    let stored = Subscriptions {
+        account_id: config::account_id(root)?,
+        hooks: parse(input)?,
+    };
     let mut file = tempfile::NamedTempFile::new_in(root)?;
-    file.write_all(input)?;
+    serde_json::to_writer(&mut file, &stored)?;
     file.as_file().sync_all()?;
     file.persist(root.join(FILE))?;
     std::fs::File::open(root)?.sync_all()?;
@@ -173,10 +224,18 @@ pub fn manage(root: &Path, command: Command) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct Update {
+    id: String,
+    raw: Arc<Value>,
+}
+
 pub struct Monitor {
     updates: Option<broadcast::Receiver<Value>>,
-    groups: BTreeMap<i64, broadcast::Sender<Option<Value>>>,
-    workers: tokio::task::JoinSet<()>,
+    // None is reserved for explicit account subscriptions. No chat group
+    // receives an unrelated account update, even before projection.
+    groups: BTreeMap<Option<i64>, broadcast::Sender<Option<Update>>>,
+    workers: tokio::task::JoinSet<Result<()>>,
 }
 
 impl Monitor {
@@ -190,25 +249,43 @@ impl Monitor {
         if hooks.is_empty() && !root.join("webhooks.sqlite3").exists() {
             return Ok(monitor);
         }
-        let outbox = Arc::new(outbox::Outbox::start(root, &hooks).await?);
-        let mut groups: BTreeMap<i64, Vec<Hook>> = BTreeMap::new();
+        let outbox = Arc::new(outbox::Outbox::start(root, &hooks, td.clone()).await?);
+        let mut groups: BTreeMap<Option<i64>, Vec<Hook>> = BTreeMap::new();
         for hook in hooks {
             groups.entry(hook.chat).or_default().push(hook);
         }
         for (chat, hooks) in groups {
-            // One ordered projection per chat, independent of slow lookups in
-            // other chats. A full buffer reports lag instead of growing.
             let (sender, receiver) = broadcast::channel(64);
             monitor.groups.insert(chat, sender);
-            monitor.workers.spawn(watch_chat(
-                td.clone(),
-                chat,
-                hooks,
-                outbox.clone(),
-                receiver,
-            ));
+            monitor
+                .workers
+                .spawn(watch(td.clone(), chat, hooks, outbox.clone(), receiver));
         }
         Ok(monitor)
+    }
+
+    fn route(&self, raw: Value) {
+        let account = self.groups.get(&None);
+        let chat = match raw["@type"].as_str() {
+            Some("updateNewMessage" | "updateMessageSendSucceeded") => {
+                raw["message"]["chat_id"].as_i64()
+            }
+            Some("updateDeleteMessages" | "updateMessageContent" | "updateMessageEdited") => {
+                raw["chat_id"].as_i64()
+            }
+            _ => None,
+        }
+        .and_then(|id| self.groups.get(&Some(id)));
+        if account.is_none() && chat.is_none() {
+            return;
+        }
+        let update = Update {
+            id: event_id(),
+            raw: Arc::new(raw),
+        };
+        for sender in [account, chat].into_iter().flatten() {
+            let _ = sender.send(Some(update.clone()));
+        }
     }
 
     pub async fn run(mut self) -> Result<()> {
@@ -217,18 +294,12 @@ impl Monitor {
         };
         loop {
             tokio::select! {
-                _ = self.workers.join_next() => anyhow::bail!("Webhook monitor stopped"),
+                worker = self.workers.join_next() => {
+                    if let Some(result) = worker { result??; }
+                    anyhow::bail!("Webhook monitor stopped");
+                },
                 event = updates.recv() => match event {
-                    Ok(update) => {
-                        let chat = match update["@type"].as_str() {
-                            Some("updateNewMessage" | "updateMessageSendSucceeded") => &update["message"]["chat_id"],
-                            Some("updateDeleteMessages" | "updateMessageContent" | "updateMessageEdited") => &update["chat_id"],
-                            _ => continue,
-                        };
-                        if let Some(group) = chat.as_i64().and_then(|id| self.groups.get(&id)) {
-                            let _ = group.send(Some(update));
-                        }
-                    }
+                    Ok(raw) => self.route(raw),
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         for group in self.groups.values() {
                             let _ = group.send(None);
@@ -241,60 +312,104 @@ impl Monitor {
     }
 }
 
-async fn watch_chat(
+async fn watch(
     td: Arc<dyn Telegram>,
-    chat: i64,
+    chat: Option<i64>,
     hooks: Vec<Hook>,
     outbox: Arc<outbox::Outbox>,
-    mut updates: broadcast::Receiver<Option<Value>>,
-) {
-    // A revoked membership or unavailable chat must not prevent the HTTP
-    // server and unrelated subscriptions from starting.
+    mut updates: broadcast::Receiver<Option<Update>>,
+) -> Result<()> {
     let mut interrupted = false;
-    let _lease = loop {
-        if read::chat(td.as_ref(), chat).await.is_ok() {
-            if let Ok(lease) = events::open_chat(td.clone(), chat).await {
-                break lease;
+    let _lease = if let Some(chat) = chat {
+        loop {
+            if read::chat(td.as_ref(), chat).await.is_ok() {
+                if let Ok(lease) = events::open_chat(td.clone(), chat).await {
+                    break Some(lease);
+                }
             }
+            interrupted = true;
+            eprintln!("Cannot monitor webhook chat {chat}. Retrying in 60 seconds.");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            updates = updates.resubscribe();
         }
-        interrupted = true;
-        eprintln!("Cannot monitor webhook chat {chat}. Retrying in 60 seconds.");
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        updates = updates.resubscribe();
+    } else {
+        None
     };
+
     loop {
         if interrupted {
-            let payload = json!({"type":"resync","chat_id":chat.to_string(),"message_ids":[]});
-            for hook in &hooks {
-                enqueue(&outbox, hook, &payload).await;
-            }
+            outbox.gap(&hooks, "stream_interrupted").await?;
             interrupted = false;
         }
         match updates.recv().await {
             Ok(Some(update)) => {
-                for (hook, body) in deliveries(td.as_ref(), chat, &hooks, &update).await {
-                    enqueue(&outbox, hook, &body).await;
-                }
+                let raw = update.raw.as_ref();
+                let items = match chat {
+                    Some(id) => deliveries(td.as_ref(), id, &hooks, raw).await,
+                    None => account_deliveries(outbox.account, &hooks, raw),
+                };
+                outbox.persist(chat, items, &update.id, raw).await?;
             }
-            Ok(None) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                interrupted = true;
-            }
-            Err(broadcast::error::RecvError::Closed) => return,
+            Ok(None) | Err(broadcast::error::RecvError::Lagged(_)) => interrupted = true,
+            Err(broadcast::error::RecvError::Closed) => return Ok(()),
         }
     }
 }
 
-async fn enqueue(queue: &outbox::Outbox, hook: &Hook, payload: &Value) {
-    if queue
-        .enqueue(hook, payload.to_string().into_bytes())
-        .await
-        .is_err()
+fn service_chat(id: i64) -> bool {
+    matches!(id, 777000 | 424000)
+}
+
+fn expired(content: &Value) -> bool {
+    content["@type"]
+        .as_str()
+        .is_some_and(|tag| tag.starts_with("messageExpired"))
+}
+
+fn short_lived(raw: &Value) -> bool {
+    raw["auto_delete_in"].as_f64().is_some_and(|n| n > 0.0)
+        || expired(&raw["content"])
+        || raw["sender_id"]["user_id"]
+            .as_i64()
+            .is_some_and(service_chat)
+        || raw["chat_id"].as_i64().is_some_and(service_chat)
+}
+
+fn account_deliveries<'a>(account: i64, hooks: &'a [Hook], raw: &Value) -> Vec<(&'a Hook, Value)> {
+    let Some(projected) = bridge::project_update(raw) else {
+        return vec![];
+    };
+    let Some(name) = projected["@type"].as_str() else {
+        return vec![];
+    };
+    let event =
+        json!({"type":"account_update","account_id":account.to_string(),"update_type":name});
+    let mut full = event.clone();
+    if name == "updateNewMessage"
+        && (short_lived(&raw["message"]) || read::restricted(&raw["message"]))
     {
-        eprintln!(
-            "Could not queue webhook {}. Check webhook status and storage.",
-            hook.name
-        );
+        full["update_unavailable"] = json!(true);
+    } else {
+        full["update"] = projected;
+        if full.to_string().len() > outbox::MAX_PAYLOAD - 64 {
+            full = event.clone();
+            full["update_unavailable"] = json!(true);
+        }
     }
+    hooks
+        .iter()
+        .filter(|h| h.account_updates && h.chat.is_none())
+        .map(|h| {
+            (
+                h,
+                if h.payload == Payload::Update {
+                    full.clone()
+                } else {
+                    event.clone()
+                },
+            )
+        })
+        .collect()
 }
 
 // Use the exact same redaction, sender projection and relative media paths as GET.
@@ -305,6 +420,9 @@ async fn deliveries<'a>(
     hooks: &'a [Hook],
     update: &Value,
 ) -> Vec<(&'a Hook, Value)> {
+    if service_chat(chat) {
+        return vec![];
+    }
     let Some(event) = events::project(chat, update) else {
         return vec![];
     };
@@ -315,25 +433,35 @@ async fn deliveries<'a>(
     let selected: Vec<_> = hooks
         .iter()
         .filter(|h| {
-            h.chat == chat
+            h.chat == Some(chat)
+                && !h.account_updates
                 && (!outgoing || h.include_outgoing)
-                && h.events.iter().any(|s| s == kind)
+                && h.events.iter().flatten().any(|s| s == kind)
         })
         .collect();
     let mut full = event.clone();
     if kind != "deleted" && selected.iter().any(|h| h.payload == Payload::Message) {
         let message = async {
-            if kind == "new" {
-                read::normalize(td, &update["message"]).await
+            let edited;
+            let raw = if kind == "new" {
+                &update["message"]
             } else {
+                if expired(&update["new_content"]) {
+                    return Err(crate::Error::Forbidden);
+                }
                 let id = update["message_id"].as_i64().ok_or(crate::Error::Invalid)?;
-                read::message(td, chat, id).await
+                edited = read::raw_message(td, chat, id).await?;
+                &edited
+            };
+            if short_lived(raw) {
+                return Err(crate::Error::Forbidden);
             }
+            read::normalize(td, raw).await
         };
         match tokio::time::timeout(Duration::from_secs(5), message).await {
             Ok(Ok(value)) => {
                 full["message"] = value;
-                if full.to_string().len() > outbox::MAX_PAYLOAD {
+                if full.to_string().len() > outbox::MAX_PAYLOAD - 64 {
                     full = event.clone();
                     full["message_unavailable"] = json!(true);
                 }

@@ -49,6 +49,7 @@ Priority: optional
 Homepage: https://github.com/octoleo/octogram
 Installed-Size: $(du -sk "$deb/usr" | cut -f1)
 Depends: ca-certificates, libc6, libgcc-s1, libssl3t64, libstdc++6, zlib1g
+Recommends: gocryptfs
 Description: Scoped HTTP access to a Telegram user account
  OctoGram exposes Telegram chats through a Rust REST service backed by TDLib.
  Run octogram --help for login, token management and service commands.

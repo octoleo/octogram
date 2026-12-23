@@ -268,6 +268,7 @@ mod tests {
 
     fn grant() -> Grant {
         Grant {
+            account_id: 7,
             id: 1,
             chats: Chats::Selected(vec![-7]),
             scopes: vec!["messages:send".into(), "bots:send".into()],

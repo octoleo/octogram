@@ -204,6 +204,7 @@ async fn effective_permissions_are_the_intersection_of_token_and_local_grant() -
     };
 
     let dir = tempfile::tempdir()?;
+    crate::config::pin_account(dir.path(), 7)?;
     let store = Store::open(dir.path())?;
     let oidc = provider();
     let mut payload = claims();
@@ -280,6 +281,55 @@ async fn effective_permissions_are_the_intersection_of_token_and_local_grant() -
 }
 
 #[tokio::test]
+async fn tdlib_client_requires_explicit_local_and_provider_permission() -> Result<()> {
+    use crate::{access::Store, auth::authenticate};
+    use clap::Parser;
+    let dir = tempfile::tempdir()?;
+    crate::config::pin_account(dir.path(), 7)?;
+    let store = Store::open(dir.path())?;
+    let oidc = provider();
+    let grant = |scopes: &[&str]| -> Result<()> {
+        let args = [
+            "octogram",
+            "token",
+            "grant-oidc",
+            "--issuer",
+            ISSUER,
+            "--sub",
+            "alice",
+            "--name",
+            "client",
+            "--all-chats",
+            "--expires",
+            "1h",
+        ];
+        let cli = crate::Cli::try_parse_from(args.into_iter().chain(scopes.iter().copied()))?;
+        let crate::Command::Token { command } = cli.command else {
+            unreachable!()
+        };
+        store.run(command)
+    };
+    for (local, scope, allowed) in [
+        (&["--all-scopes"][..], "tdlib:client", false),
+        (&["--scope", "tdlib:client"], "*", false),
+        (&["--scope", "tdlib:client"], "tdlib:*", false),
+        (&["--scope", "tdlib:client"], "tdlib:client", true),
+    ] {
+        grant(local)?;
+        let mut payload = claims();
+        payload["scope"] = json!(scope);
+        let token = sign("at+jwt", "test", &payload);
+        let effective = authenticate(&store, Some(&oidc), &token, true)
+            .await
+            .ok()
+            .context("grant rejected")?;
+        assert_eq!(effective.account_id, 7);
+        assert_eq!(effective.require_all(&["tdlib:client"]).is_ok(), allowed);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn oidc_media_links_require_both_scopes_and_follow_the_issuing_grant() -> Result<()> {
     use crate::{
         access::Store,
@@ -309,6 +359,7 @@ async fn oidc_media_links_require_both_scopes_and_follow_the_issuing_grant() -> 
     }
 
     let dir = tempfile::tempdir()?;
+    crate::config::pin_account(dir.path(), 7)?;
     let store = Store::open(dir.path())?;
     let app = router(App::new(
         std::sync::Arc::new(Audio),
