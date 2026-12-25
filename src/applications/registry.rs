@@ -45,6 +45,7 @@ pub enum Command {
 }
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("enrollment").required(true).args(["public","key_thumbprint","oauth_client_id"])))]
 pub struct Registration {
     client_id: String,
     #[arg(long)]
@@ -52,15 +53,14 @@ pub struct Registration {
     #[arg(long, default_value = "")]
     description: String,
     /// Public device enrollment. A client ID is not proof of app identity.
-    #[arg(
-        long,
-        conflicts_with = "key_thumbprint",
-        required_unless_present = "key_thumbprint"
-    )]
+    #[arg(long)]
     public: bool,
     /// Restrict to pre-authorized ES256 device keys (RFC 7638 thumbprints). Repeat as needed.
-    #[arg(long, required_unless_present = "public")]
+    #[arg(long)]
     key_thumbprint: Vec<String>,
+    /// Require the configured provider to authorize this client for applications:pair.
+    #[arg(long)]
+    oauth_client_id: Option<String>,
     #[arg(long, default_value = "default")]
     profile: String,
     #[arg(long, value_delimiter = ',', required = true)]
@@ -92,6 +92,7 @@ pub(super) struct Policy {
     pub scopes: Vec<String>,
     chats: Vec<i64>,
     pub keys: Vec<String>,
+    pub oauth_client_id: Option<String>,
     pub max_devices: u32,
     pub lifetime: u64,
     pub qr_only: bool,
@@ -121,7 +122,8 @@ impl Policy {
         json!({
             "client_id":self.client_id,"name":self.name,"description":self.description,
             "revision":self.revision, "registration_open":open,
-            "enrollment":if self.keys.is_empty(){"public"}else{"registered_keys"},
+            "enrollment":if self.oauth_client_id.is_some(){"oauth"}else if self.keys.is_empty(){"public"}else{"registered_keys"},
+            "oauth_client_id":self.oauth_client_id,
             "allowed":self.scopes,"denied":denied,
             "chat_selection":if self.chats.is_empty(){"all"}else{"selected"},
             "methods":if self.qr_only{vec!["qr"]}else{vec!["qr","phone"]},
@@ -209,12 +211,18 @@ impl Registry {
             "Invalid application name or description"
         );
         ensure!(
-            reg.public != !reg.key_thumbprint.is_empty()
+            (reg.public as u8
+                + (!reg.key_thumbprint.is_empty()) as u8
+                + reg.oauth_client_id.is_some() as u8)
+                == 1
+                && reg.oauth_client_id.as_ref().is_none_or(|id| !id.is_empty()
+                    && id.len() <= 255
+                    && id.bytes().all(|b| b.is_ascii_graphic()))
                 && reg
                     .key_thumbprint
                     .iter()
                     .all(|k| URL_SAFE_NO_PAD.decode(k).is_ok_and(|v| v.len() == 32)),
-            "Provide --public or a valid --key-thumbprint"
+            "Choose --public, a valid --key-thumbprint or --oauth-client-id"
         );
         self.telegram(&reg.profile)?;
         ensure!(
@@ -235,7 +243,7 @@ impl Registry {
             ("media:send", "messages:send"),
             ("messages:forward", "messages:read"),
             ("messages:forward", "media:read"),
-            ("members:manage", "messages:delete"),
+            ("messages:forward", "media:send"),
             ("sponsors:report", "messages:read"),
         ] {
             if scopes.iter().any(|s| s == scope) {
@@ -259,6 +267,7 @@ impl Registry {
             scopes,
             chats,
             keys: reg.key_thumbprint,
+            oauth_client_id: reg.oauth_client_id,
             revision: secret("rev_"),
             profile: reg.profile,
             max_devices: reg.max_devices,

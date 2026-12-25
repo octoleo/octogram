@@ -186,6 +186,13 @@ async fn authorize(State(app): Service, mut req: Request, next: Next) -> Result<
 /// Axum's default extractor rejections include user-provided field names and
 /// strings. Return consistent errors even when a handler never ran.
 async fn response_headers(req: Request, next: Next) -> Response {
+    let device_request = req.headers().contains_key("dpop")
+        || req.uri().path().starts_with("/v1/applications/")
+        || req.headers().get(header::AUTHORIZATION).is_some_and(|v| {
+            v.as_bytes()
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"dpop "))
+        });
     let mut res = next.run(req).await;
     let status = res.status();
     if status.is_client_error()
@@ -215,6 +222,12 @@ async fn response_headers(req: Request, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if status == StatusCode::UNAUTHORIZED && device_request {
+        res.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("DPoP algs=\"ES256\""),
+        );
+    }
     if status == StatusCode::TOO_MANY_REQUESTS {
         res.headers_mut()
             .entry(header::RETRY_AFTER)

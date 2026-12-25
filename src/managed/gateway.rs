@@ -36,6 +36,7 @@ pub(super) type Sender = SendRequest<Body>;
 
 #[derive(Clone)]
 struct Route {
+    device: bool,
     sender: Sender,
     capacity: Arc<Semaphore>,
 }
@@ -66,8 +67,9 @@ impl Gateway {
         self.desired.store(count, Ordering::Relaxed);
     }
 
-    pub(super) fn route(&self, name: &str, sender: Option<Sender>) {
-        let route = sender.map(|sender| Route {
+    pub(super) fn route(&self, name: &str, sender: Option<(Sender, bool)>) {
+        let route = sender.map(|(sender, device)| Route {
+            device,
             sender,
             // Reserve room for supervisor probes and other accounts' work.
             capacity: Arc::new(Semaphore::new(64)),
@@ -141,9 +143,16 @@ async fn forward(State(gateway): State<Gateway>, mut req: Request) -> Result<Res
         .read()
         .map_err(|_| Error::Unavailable)?
         .get(&name)
-        .ok_or(Error::NotFound)?
+        .ok_or(if device.is_some() {
+            Error::Unavailable
+        } else {
+            Error::NotFound
+        })?
         .clone()
         .ok_or(Error::Unavailable)?;
+    if worker.device != device.is_some() {
+        return Err(Error::Unauthorized);
+    }
     // Rebuild headers rather than forwarding hop-by-hop fields, proxy
     // assertions or cookies. Keep duplicates for the worker's strict checks.
     let permit = worker

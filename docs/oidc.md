@@ -1,9 +1,10 @@
 # Use an OpenID Connect provider
 
-OctoGram signs in to Telegram once as the account owner. People and applications
-call the REST API with OAuth access tokens. Each subject needs a separate
-[local grant](permissions.md), even when the provider already issued every
-requested scope. The API never accepts an ID token.
+An external identity provider can authorize access to an existing account
+or [control who may start application pairing](#require-oauth-approval-for-application-pairing).
+OAuth access to an existing account requires a separate [local grant](permissions.md)
+for each subject, even when the provider already issued every requested scope.
+The API never accepts an ID token.
 
 The operator must sign in to the intended Telegram account before issuing
 a grant. For named profiles, use the same `--account` on the service and all grant commands.
@@ -43,6 +44,32 @@ For the packaged systemd user service, add the issuer and audience as
 `OCTOGRAM_OIDC_ONLY=true` there to disable local tokens. Run
 `systemctl --user restart octogram.service` to load the new settings.
 Keep access tokens out of that file.
+
+## Require OAuth approval for application pairing
+
+For [Applications](applications.md), configure the issuer and audience on the
+managed listener. Leave `--oidc-only` off so it can issue device credentials.
+Register the application with `--oauth-client-id` in place of `--public`.
+Use the exact client ID from your provider and restrict the `applications:pair`
+scope to users who may enroll a device. This scope grants no chat access.
+The application's public metadata exposes `oauth_client_id` plus the issuer,
+audience and required scope under `oauth`.
+
+1. Obtain a short-lived provider access token for the OctoGram audience with
+   `applications:pair`. Use [device authorization](https://www.rfc-editor.org/rfc/rfc8628)
+   on a limited-input device or the [authorization code flow with PKCE](https://www.rfc-editor.org/rfc/rfc9700#section-2.1.1)
+   using `S256`. The provider hosts sign-in. For a CLI check, set
+   `OCTOGRAM_OIDC_CLIENT_ID` to the registered client ID and run
+   `token=$(octogram oidc-login --scope applications:pair)`.
+2. Send the provider token only to `POST /v1/applications/{client}/pair` as
+   `Authorization: Bearer` followed by the token. Also send a fresh `DPoP`
+   proof signed by the installation key. Set `ath` to the unpadded base64url
+   SHA-256 digest of the provider token alone. OctoGram checks the signed
+   `client_id` and the exact scope. Wildcards do not qualify.
+3. Continue with the returned pairing token and the same installation key.
+   Complete Telegram sign-in and use OctoGram's device credentials for chat
+   requests. Provider approval applies only at enrollment. Use
+   `octogram application revoke` to disconnect an existing device.
 
 ## Authorize a read-only feed
 

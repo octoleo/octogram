@@ -3,7 +3,7 @@ use super::{
     pairing::{Answer, Sessions},
     proof, Registry,
 };
-use crate::Error;
+use crate::{oidc::Oidc, Error};
 use anyhow::{ensure, Result};
 use axum::{
     body::Body,
@@ -21,6 +21,7 @@ use std::{env, net::IpAddr, path::Path as FsPath, sync::Arc, time::Duration};
 #[derive(Clone)]
 pub(crate) struct Service {
     origin: String,
+    provider: Arc<tokio::sync::OnceCell<Oidc>>,
     registry: Registry,
     sessions: Arc<Sessions>,
 }
@@ -59,18 +60,58 @@ impl Service {
         let sessions = Sessions::new(registry.clone())?;
         Ok(Some(Self {
             origin,
+            provider: Default::default(),
             registry,
             sessions,
         }))
     }
 
-    pub async fn maintenance(self) {
-        loop {
-            if self.sessions.sweep().await.is_err() {
-                eprintln!("Device cleanup pending. Will retry.");
+    // Reconcile the attachment to the verified Telegram identity on the same
+    // blocking pass that discovers managed workers. Lost sessions free capacity.
+    pub fn enabled_devices(
+        &self,
+        managed: &FsPath,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        let db = self.registry.db()?;
+        let mut stmt=db.prepare("SELECT device,account FROM devices WHERE revoked=0 AND account IS NOT NULL AND expires>unixepoch()")?;
+        let mut devices = std::collections::HashMap::new();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, account) in rows {
+            ensure!(super::device_name(&id), "Invalid application device record");
+            if managed
+                .join(&id)
+                .join("state")
+                .join(crate::storage::SIGNED_OUT)
+                .exists()
+            {
+                self.registry.revoke(&id)?;
+            } else {
+                devices.insert(id, account);
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
         }
+        Ok(devices)
+    }
+
+    pub async fn maintenance(self) {
+        let retire = async {
+            loop {
+                if self.sessions.retire().await.is_err() {
+                    eprintln!("Device logout pending. Will retry.");
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        };
+        let expire = async {
+            loop {
+                if self.sessions.sweep().await.is_err() {
+                    eprintln!("Pairing cleanup pending. Will retry.");
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        };
+        tokio::join!(retire, expire);
     }
 
     pub fn router(&self) -> Router {
@@ -190,7 +231,15 @@ async fn metadata(State(s): State<Service>, Path(id): Path<String>) -> Output {
         .blocking(move |r| r.policy(&id))
         .await?
         .ok_or(Error::NotFound)?;
-    Ok(Json(p.metadata(open)))
+    let mut data = p.metadata(open);
+    if p.oauth_client_id.is_some() {
+        let issuer = env::var("OCTOGRAM_OIDC_ISSUER").map_err(|_| Error::Unavailable)?;
+        let audience = env::var("OCTOGRAM_OIDC_AUDIENCE").map_err(|_| Error::Unavailable)?;
+        Oidc::validate_configuration(&issuer, &audience).map_err(|_| Error::Unavailable)?;
+        data["oauth"] =
+            serde_json::json!({"issuer":issuer,"audience":audience,"scope":"applications:pair"});
+    }
+    Ok(Json(data))
 }
 
 #[derive(Deserialize)]
@@ -208,11 +257,38 @@ async fn pair(
     Extension(ip): Extension<IpAddr>,
     Json(start): Json<Start>,
 ) -> Output {
-    let (key, _) = s.proof(&headers, &Method::POST, uri.0.path(), None)?;
     let (p, open) = s
         .blocking(move |r| r.policy(&id))
         .await?
         .ok_or(Error::NotFound)?;
+    let key = if let Some(client) = &p.oauth_client_id {
+        let token = crate::auth::bearer(&headers)?;
+        let key = proof::verify(
+            &headers,
+            &Method::POST,
+            &format!("{}{}", s.origin, uri.0.path()),
+            Some(token),
+        )
+        .map_err(|_| Error::Unauthorized)?;
+        let provider = s
+            .provider
+            .get_or_try_init(|| async {
+                let issuer = env::var("OCTOGRAM_OIDC_ISSUER").map_err(|_| Error::Unavailable)?;
+                let audience =
+                    env::var("OCTOGRAM_OIDC_AUDIENCE").map_err(|_| Error::Unavailable)?;
+                Oidc::discover(&issuer, &audience)
+                    .await
+                    .map_err(|_| Error::Unavailable)
+            })
+            .await?;
+        provider
+            .verify_pairing(token, client)
+            .await
+            .map_err(|_| Error::Forbidden)?;
+        key
+    } else {
+        s.proof(&headers, &Method::POST, uri.0.path(), None)?.0
+    };
     if !open || p.revision != start.revision || !(p.keys.is_empty() || p.keys.contains(&key)) {
         return Err(Error::Forbidden);
     }

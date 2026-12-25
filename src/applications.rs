@@ -5,6 +5,8 @@ mod http;
 mod pairing;
 mod proof;
 mod registry;
+#[cfg(test)]
+mod tests;
 
 use crate::{config, managed::Profile, storage, td};
 use anyhow::{ensure, Context, Result};
@@ -20,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{
     fs,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 
@@ -91,7 +94,7 @@ impl Registry {
         ensure!(device_name(id), "Invalid device");
         self.telegram(profile)?;
         let dir = self.base.join("managed").join(id);
-        fs::create_dir(&dir)?;
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
         config::save_new(&dir, MARKER, id.as_bytes())?;
         let mut seed = [0; 32];
         OsRng.try_fill_bytes(&mut seed)?;

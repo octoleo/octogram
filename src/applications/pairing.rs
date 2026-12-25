@@ -4,6 +4,7 @@
 use super::{devices::digest, registry::Policy, secret, Registry, PAIR_TTL};
 use crate::{config, managed::Profile, storage, Error};
 use anyhow::{ensure, Context, Result};
+use futures_util::{stream, StreamExt};
 use jsonwebtoken::get_current_timestamp as now;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -390,14 +391,18 @@ impl Sessions {
                 }
             }
         }
-        let mut retry = Vec::new();
-        for id in self.registry.retired()? {
-            if self.registry.clean(&id).await.is_err() {
-                retry.push(id)
-            }
-        }
-        if !retry.is_empty() {
-            eprintln!("{} device logout(s) pending. Will retry.", retry.len());
+        Ok(())
+    }
+
+    pub async fn retire(&self) -> Result<()> {
+        let failures = stream::iter(self.registry.retired()?)
+            .map(|id| async move { self.registry.clean(&id).await })
+            .buffer_unordered(4)
+            .filter(|r| std::future::ready(r.is_err()))
+            .count()
+            .await;
+        if failures != 0 {
+            eprintln!("{failures} device logout(s) pending. Will retry.");
         }
         Ok(())
     }

@@ -46,6 +46,7 @@ fn spawn(profile: &Profile, record: &Registration, oidc_only: bool) -> Result<(C
         .arg("worker");
     // Never inject a shared account, bootstrap URL, Telegram credentials,
     // database key, bot secret or inherited listener into a child.
+    let device = crate::applications::is_device(&profile.dir);
     for key in [
         "PATH",
         "HOME",
@@ -56,6 +57,9 @@ fn spawn(profile: &Profile, record: &Registration, oidc_only: bool) -> Result<(C
         "OCTOGRAM_OIDC_ISSUER",
         "OCTOGRAM_OIDC_AUDIENCE",
     ] {
+        if device && key.starts_with("OCTOGRAM_OIDC_") {
+            continue;
+        }
         if let Some(value) = env::var_os(key) {
             cmd.env(key, value);
         }
@@ -100,7 +104,10 @@ async fn connected(
         profile.registration()?.as_ref() == Some(record),
         "Account was changed"
     );
-    gateway.route(&profile.name, Some(tx.clone()));
+    gateway.route(
+        &profile.name,
+        Some((tx.clone(), crate::applications::is_device(&profile.dir))),
+    );
     profile.runtime(record, "ready", child.id())?;
     loop {
         tokio::select! {
@@ -169,18 +176,34 @@ async fn reconcile(
     oidc_only: bool,
 ) -> Result<()> {
     let directory = dir.to_owned();
-    let applications = gateway.applications.is_some();
+    let applications = gateway.applications.clone();
     let (wanted, invalid) = tokio::task::spawn_blocking(move || {
         let dir = &directory;
         let mut wanted = BTreeMap::new();
         let mut invalid = 0;
+        let devices = applications
+            .as_ref()
+            .map(|s| s.enabled_devices(dir))
+            .transpose()
+            .unwrap_or_else(|_| {
+                // Fail closed for every device, but keep unrelated operator
+                // profiles serving while the application registry recovers.
+                invalid += 1;
+                None
+            })
+            .unwrap_or_default();
         for name in names(dir)? {
-            if !applications && crate::applications::is_device(&dir.join(&name)) {
+            let is_device = crate::applications::is_device(&dir.join(&name));
+            if is_device && !devices.contains_key(&name) {
                 continue;
             }
             let result = Profile::open(dir, &name, false).and_then(|p| Ok((p.registration()?, p)));
             match result {
                 Ok((Some(record), profile)) => {
+                    if is_device && devices.get(&name) != Some(&record.account_id) {
+                        invalid += 1;
+                        continue;
+                    }
                     wanted.insert(name, (profile, record));
                 }
                 Ok((None, _)) => {}

@@ -151,12 +151,17 @@ fn signing_keys(document: Value) -> Result<HashMap<String, DecodingKey>> {
 }
 
 impl Oidc {
-    pub async fn discover(issuer: &str, audience: &str) -> Result<Self> {
+    pub(crate) fn validate_configuration(issuer: &str, audience: &str) -> Result<()> {
         ensure!(
             https(issuer)?.query().is_none(),
             "issuer cannot contain a query"
         );
         ensure!(!audience.trim().is_empty(), "missing API audience");
+        Ok(())
+    }
+
+    pub async fn discover(issuer: &str, audience: &str) -> Result<Self> {
+        Self::validate_configuration(issuer, audience)?;
         let client = Client::builder()
             .https_only(true)
             .redirect(Policy::none())
@@ -284,6 +289,20 @@ impl Oidc {
             );
         }
         Ok(claims)
+    }
+
+    /// Authorize starting a Telegram login for one registered OAuth client.
+    /// Pairing creates no OIDC chat grant and yields no resource identity.
+    pub(crate) async fn verify_pairing(&self, token: &str, client_id: &str) -> Result<()> {
+        let claims = self.claims(token, None).await?;
+        ensure!(
+            claims.client_id.as_deref() == Some(client_id)
+                && claims.scope.as_deref().is_some_and(|scopes| {
+                    scopes.split(' ').any(|scope| scope == "applications:pair")
+                }),
+            "access token does not authorize application pairing"
+        );
+        Ok(())
     }
 
     pub async fn verify(&self, bearer: &str) -> Result<Identity> {

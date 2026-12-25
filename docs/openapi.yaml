@@ -80,10 +80,14 @@ paths:
       summary: Start Telegram sign-in with a new device proof
       description: |
         Choose a method from getApplication and send the exact revision the
-        user approved. Send a DPoP proof without Authorization or ath.
+        user approved. Send a DPoP proof without Authorization or ath for public
+        or registered-key enrollment. For oauth, also supply an issuer bearer
+        token with applications:pair and bind its hash in the proof (ath).
         Use the same installation key throughout pairing and later requests.
       security:
         - deviceProof: []
+        - enrollmentBearer: []
+          deviceProof: []
       requestBody:
         required: true
         content:
@@ -1007,6 +1011,10 @@ components:
         local tokens. The issuer and subject need an active local grant. Only
         scopes shared by the access token and grant are effective. ID tokens
         are rejected. Send exactly one Authorization header.
+    enrollmentBearer:
+      type: http
+      scheme: bearer
+      description: Provider JWT access token for the configured audience and client, with applications:pair.
     deviceAccess:
       type: http
       scheme: DPoP
@@ -1034,7 +1042,7 @@ components:
         up to 60 seconds old or 10 seconds ahead. The proof is limited to
         8192 bytes. When using Authorization, set ath to the unpadded
         base64url-encoded SHA-256 digest of the token alone. Omit ath on
-        pair and refresh. Keep the private key on the device. Use TLS to
+        pair without OAuth and on refresh. Keep the private key on the device. Use TLS to
         protect bodies, query strings, answers and credentials.
     mediaTicket:
       type: apiKey
@@ -1218,8 +1226,16 @@ components:
         registration_open: {type: boolean}
         enrollment:
           type: string
-          enum: [public, registered_keys]
+          enum: [public, registered_keys, oauth]
           description: Registered keys require a device thumbprint approved by the operator.
+        oauth_client_id: {type: [string, 'null']}
+        oauth:
+          type: object
+          required: [issuer, audience, scope]
+          properties:
+            issuer: {type: string, format: uri}
+            audience: {type: string}
+            scope: {const: 'applications:pair'}
         allowed:
           type: array
           uniqueItems: true
