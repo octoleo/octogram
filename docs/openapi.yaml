@@ -1,13 +1,18 @@
 openapi: 3.1.0
 info:
   title: OctoGram
-  version: 0.4.0
+  version: 0.5.0
   description: |
     Select the single-account server or supply an account name for a managed
     listener. Only a configured default accepts unqualified paths in managed
-    mode. Local and OIDC grants belong to the selected Telegram user. Operators grant exact chat IDs or
-    opt into all supported cloud chats, separately from action permissions.
-    Telegram also enforces each sender's rights.
+    mode. Local, OIDC and application grants belong to the selected Telegram
+    user. Operators choose specific chats or all supported cloud chats and
+    separately grant actions. Telegram also enforces each sender's rights.
+    When Applications is enabled, review /v1/applications/{client} on the
+    manager, then pair a device. Use the returned api_base for chat requests.
+    Each device request after the public metadata lookup needs a fresh DPoP
+    proof signed by the installation key. Application grants
+    exclude the TDLib bridge, bot publishing and signed media link creation.
     Use decimal strings for REST identifiers. The TDLib bridge follows the
     method's native JSON types. Use HTTPS off loopback.
     JSON requests are limited to 64 KiB. If a send times out, check history
@@ -23,6 +28,8 @@ servers:
         description: Case-sensitive registered account name
 security:
   - bearer: []
+  - deviceAccess: []
+    deviceProof: []
 paths:
   /healthz:
     servers:
@@ -41,6 +48,201 @@ paths:
                 required: [status]
                 properties:
                   status: {type: string, const: ready}
+        '503': {$ref: '#/components/responses/Error'}
+  /applications/{client}:
+    servers: [{url: /v1}]
+    parameters:
+      - {$ref: '#/components/parameters/ClientId'}
+    get:
+      operationId: getApplication
+      summary: Review the application and its permissions before pairing
+      description: |
+        Public on a managed listener with Applications enabled. Show the
+        policy to the user and obtain consent before submitting its revision.
+        A paused application still returns metadata with registration_open false.
+      security: []
+      responses:
+        '200':
+          description: Public registration policy without account details or credentials.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Application'}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /applications/{client}/pair:
+    servers: [{url: /v1}]
+    parameters:
+      - {$ref: '#/components/parameters/ClientId'}
+    post:
+      operationId: startPairing
+      summary: Start Telegram sign-in with a new device proof
+      description: |
+        Choose a method from getApplication and send the exact revision the
+        user approved. Send a DPoP proof without Authorization or ath.
+        Use the same installation key throughout pairing and later requests.
+      security:
+        - deviceProof: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [method, revision]
+              properties:
+                method: {type: string, enum: [phone, qr]}
+                revision: {type: string, minLength: 1}
+      responses:
+        '200':
+          description: A temporary credential for next and cancel. The times are in seconds.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state, pairing_token, expires_in, interval]
+                properties:
+                  state: {const: starting}
+                  pairing_token: {type: string, minLength: 1}
+                  expires_in: {const: 600}
+                  interval: {const: 1, description: Minimum delay between polls in seconds}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /applications/{client}/next:
+    servers: [{url: /v1}]
+    parameters:
+      - {$ref: '#/components/parameters/ClientId'}
+    post:
+      operationId: advancePairing
+      summary: Poll the current challenge or submit one answer
+      description: |
+        Authorize with the pairing token. Poll with an empty JSON object at
+        the advertised interval. For a prompt, send its exact state and the
+        user's answer once, then poll again. Replace a displayed QR code when
+        qr_url changes. Only ready returns credentials for API calls.
+        Keep the QR URL, answers and all credentials out of logs.
+      security:
+        - pairingToken: []
+          deviceProof: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  maxProperties: 0
+                - type: object
+                  additionalProperties: false
+                  required: [state, value]
+                  properties:
+                    state: {$ref: '#/components/schemas/PromptName'}
+                    value:
+                      type: string
+                      minLength: 1
+                      maxLength: 1024
+                      writeOnly: true
+                      description: Up to 1024 UTF-8 bytes without NUL. Preserve spaces in passwords.
+                  if: {properties: {state: {const: phone}}}
+                  then: {properties: {value: {pattern: '^\+[1-9][0-9]{4,14}$'}}}
+            examples:
+              poll: {value: {}}
+              phone: {value: {state: phone, value: '+12025550123'}}
+      responses:
+        '200':
+          description: Current state. A QR login can also require a two-step verification password.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PairingState'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /applications/{client}/cancel:
+    servers: [{url: /v1}]
+    parameters:
+      - {$ref: '#/components/parameters/ClientId'}
+    post:
+      operationId: cancelPairing
+      summary: End a pending login with its pairing token
+      security:
+        - pairingToken: []
+          deviceProof: []
+      requestBody: {$ref: '#/components/requestBodies/Empty'}
+      responses:
+        '204': {$ref: '#/components/responses/Done'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /applications/{client}/refresh:
+    servers: [{url: /v1}]
+    parameters:
+      - {$ref: '#/components/parameters/ClientId'}
+    post:
+      operationId: refreshDevice
+      summary: Rotate both credentials using the original device key
+      description: |
+        Send the refresh token in the JSON body. Send a fresh DPoP proof
+        without Authorization or ath. Store both returned tokens together.
+      security:
+        - deviceProof: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [refresh_token]
+              properties:
+                refresh_token: {type: string, minLength: 1, writeOnly: true}
+      responses:
+        '200':
+          description: Replacement device credentials.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeviceTokens'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /applications/{client}/revoke:
+    servers: [{url: /v1}]
+    parameters:
+      - {$ref: '#/components/parameters/ClientId'}
+    post:
+      operationId: revokeDevice
+      summary: Disconnect the device identified by the access token
+      description: Other devices and CLI grants keep their own access.
+      security:
+        - deviceAccess: []
+          deviceProof: []
+      requestBody: {$ref: '#/components/requestBodies/Empty'}
+      responses:
+        '204': {$ref: '#/components/responses/Done'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
   /tdlib/{method}:
     post:
@@ -241,6 +443,38 @@ paths:
       responses:
         '201': {$ref: '#/components/responses/Receipt'}
         default: {$ref: '#/components/responses/Error'}
+  /chats/{id}/viewed:
+    parameters:
+      - {$ref: '#/components/parameters/Chat'}
+    post:
+      operationId: reportViewedMessages
+      summary: Report history items actually displayed to the user
+      description: |
+        Requires messages:read and messages:view. Reporting visible history
+        can advance the read position or increment a view counter. Exclude
+        prefetched items and report sponsored messages through reportSponsor.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [message_ids]
+              properties:
+                message_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  uniqueItems: true
+                  items:
+                    $ref: '#/components/schemas/PositiveId'
+                    maxLength: 16
+                    description: Canonical decimal string from 1 through 9007199254740991.
+            example: {message_ids: ['27']}
+      responses:
+        '204': {$ref: '#/components/responses/Done'}
+        default: {$ref: '#/components/responses/Error'}
   /chats/{id}/messages/{mid}:
     parameters:
       - {$ref: '#/components/parameters/Chat'}
@@ -294,6 +528,8 @@ paths:
         Restricted content cannot be retrieved.
       security:
         - bearer: []
+        - deviceAccess: []
+          deviceProof: []
         - mediaTicket: []
       parameters:
         - {$ref: '#/components/parameters/Range'}
@@ -309,6 +545,8 @@ paths:
       description: Requires media:read or a signed URL for this file. Ignores Range.
       security:
         - bearer: []
+        - deviceAccess: []
+          deviceProof: []
         - mediaTicket: []
       responses:
         '200': {$ref: '#/components/responses/MediaHead'}
@@ -325,6 +563,8 @@ paths:
         Restricted content cannot be retrieved.
       security:
         - bearer: []
+        - deviceAccess: []
+          deviceProof: []
         - mediaTicket: []
       parameters:
         - {$ref: '#/components/parameters/Range'}
@@ -340,6 +580,8 @@ paths:
       description: Requires media:read or a signed URL for this file. Ignores Range.
       security:
         - bearer: []
+        - deviceAccess: []
+          deviceProof: []
         - mediaTicket: []
       responses:
         '200': {$ref: '#/components/responses/MediaHead'}
@@ -357,6 +599,8 @@ paths:
         Restricted content cannot be retrieved.
       security:
         - bearer: []
+        - deviceAccess: []
+          deviceProof: []
         - mediaTicket: []
       parameters:
         - {$ref: '#/components/parameters/Range'}
@@ -372,6 +616,8 @@ paths:
       description: Requires media:read or a signed URL for this file. Ignores Range.
       security:
         - bearer: []
+        - deviceAccess: []
+          deviceProof: []
         - mediaTicket: []
       responses:
         '200': {$ref: '#/components/responses/MediaHead'}
@@ -761,6 +1007,35 @@ components:
         local tokens. The issuer and subject need an active local grant. Only
         scopes shared by the access token and grant are effective. ID tokens
         are rejected. Send exactly one Authorization header.
+    deviceAccess:
+      type: http
+      scheme: DPoP
+      description: |
+        Send Authorization: DPoP <access_token> together with deviceProof.
+        Use api_base from the ready response for the device's chat operations.
+    pairingToken:
+      type: http
+      scheme: DPoP
+      description: |
+        Send Authorization: DPoP <pairing_token> together with deviceProof.
+        This temporary token works only for next and cancel on the same application.
+    deviceProof:
+      type: apiKey
+      in: header
+      name: DPoP
+      description: |
+        Send one fresh RFC 9449 proof JWT per request, including polls. Use
+        only typ dpop+jwt, alg ES256 and the device's public EC P-256 jwk
+        in the protected header. Include the 32-byte x and y coordinates
+        using unpadded base64url.
+        Sign the exact HTTP method in htm and the full public URI in htu
+        with the query and fragment omitted. Use a fresh random jti (16–128
+        printable ASCII characters without spaces) and Unix seconds in iat,
+        up to 60 seconds old or 10 seconds ahead. The proof is limited to
+        8192 bytes. When using Authorization, set ath to the unpadded
+        base64url-encoded SHA-256 digest of the token alone. Omit ath on
+        pair and refresh. Keep the private key on the device. Use TLS to
+        protect bodies, query strings, answers and credentials.
     mediaTicket:
       type: apiKey
       name: ticket
@@ -777,6 +1052,12 @@ components:
       required: true
       schema: {type: integer, minimum: 0}
   parameters:
+    ClientId:
+      name: client
+      in: path
+      required: true
+      description: Case-sensitive application identifier registered by the operator.
+      schema: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
     Range:
       name: Range
       in: header
@@ -805,6 +1086,13 @@ components:
       required: true
       description: Current sponsored message ID returned by listSponsors.
       schema: {$ref: '#/components/schemas/PositiveId'}
+  requestBodies:
+    Empty:
+      required: true
+      content:
+        application/json:
+          schema: {type: object, maxProperties: 0}
+          example: {}
   responses:
     Done:
       description: Operation completed with no response body
@@ -915,6 +1203,95 @@ components:
                       rate_limited, telegram_error, service_unavailable]
           example: {error: {code: access_denied}}
   schemas:
+    Application:
+      type: object
+      required: [client_id, name, description, revision, registration_open, enrollment,
+        allowed, denied, chat_selection, methods, token_type, proof_alg,
+        device_lifetime, session_location, secret_chats]
+      properties:
+        client_id: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
+        name: {type: string, minLength: 1, maxLength: 100}
+        description: {type: string, maxLength: 500}
+        revision:
+          type: string
+          description: Opaque identifier of the exact policy shown to the user.
+        registration_open: {type: boolean}
+        enrollment:
+          type: string
+          enum: [public, registered_keys]
+          description: Registered keys require a device thumbprint approved by the operator.
+        allowed:
+          type: array
+          uniqueItems: true
+          minItems: 1
+          items: {type: string}
+          examples: [['messages:read', 'messages:view']]
+        denied:
+          type: array
+          uniqueItems: true
+          items: {type: string}
+        chat_selection:
+          type: string
+          enum: [all, selected]
+          description: The public policy omits specific chat IDs.
+        methods:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {type: string, enum: [qr, phone]}
+        token_type: {const: DPoP}
+        proof_alg: {const: ES256}
+        device_lifetime: {type: integer, minimum: 60, maximum: 31536000, description: Seconds from successful pairing}
+        session_location: {const: server}
+        secret_chats: {const: false}
+    PromptName:
+      type: string
+      enum: [phone, code, password, email_address, email_code]
+      description: Use the international phone number or the exact answer to the current Telegram challenge.
+    PairingState:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [state]
+          properties:
+            state: {type: string, enum: [starting, pending]}
+        - type: object
+          additionalProperties: false
+          required: [state, qr_url]
+          properties:
+            state: {const: qr}
+            qr_url:
+              type: string
+              format: uri
+              pattern: '^tg://login\?token=[A-Za-z0-9_-]+={0,2}$'
+              description: Render locally as a QR code and replace it whenever Telegram supplies a new URL.
+        - type: object
+          additionalProperties: false
+          required: [state]
+          properties:
+            state: {$ref: '#/components/schemas/PromptName'}
+            delivery: {type: string, enum: [telegram, sms, call, other], description: Delivery method for the login code}
+            length: {type: integer, minimum: 1, maximum: 256, description: Code length when supplied by Telegram}
+            error: {const: invalid_answer, description: Ask the user for a corrected answer before trying again.}
+        - {$ref: '#/components/schemas/DeviceTokens'}
+    DeviceTokens:
+      type: object
+      required: [state, token_type, device_id, api_base, access_token,
+        refresh_token, expires_in, device_expires_at, scope]
+      properties:
+        state: {const: ready}
+        token_type: {const: DPoP}
+        device_id: {type: string, pattern: '^dev_[A-Za-z0-9_-]{43}$'}
+        api_base:
+          type: string
+          format: uri-reference
+          pattern: '^/v1/accounts/dev_[A-Za-z0-9_-]{43}$'
+          description: Resolve against the trusted OctoGram origin and append the chat endpoint path.
+        access_token: {type: string, minLength: 1}
+        refresh_token: {type: string, minLength: 1}
+        expires_in: {type: integer, minimum: 0, maximum: 900, description: Remaining access token lifetime in seconds}
+        device_expires_at: {type: integer, minimum: 0, description: Absolute device deadline in Unix seconds. Refresh does not extend it.}
+        scope: {type: string, minLength: 1, description: Space-separated granted scopes}
     ChatId:
       type: string
       pattern: '^-?[1-9][0-9]*$'
