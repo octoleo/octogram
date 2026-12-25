@@ -22,6 +22,7 @@ const SCOPES: &[&str] = &[
     "chats:read",
     "chats:manage",
     "messages:read",
+    "messages:view",
     "messages:send",
     "messages:forward",
     "bots:send",

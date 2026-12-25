@@ -101,6 +101,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/chats/{id}", get(chat).patch(settings))
         .route("/chats/{id}/members/{user}", patch(member))
         .route("/chats/{id}/messages", get(history).post(send))
+        .route("/chats/{id}/viewed", post(viewed))
         .route("/chats/{id}/bot-messages", post(crate::bot::send))
         .route("/chats/{id}/forwards", post(write::forward::send))
         .route(
@@ -413,3 +414,43 @@ async fn report(
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Viewed {
+    message_ids: Vec<String>,
+}
+
+/// A history fetch can be a prefetch. Only a client reporting a visible
+/// history item should change Telegram's read position or view count.
+async fn viewed(
+    State(app): Service,
+    Extension(grant): Access,
+    Path(chat): Path<i64>,
+    Json(view): Json<Viewed>,
+) -> Result<StatusCode, Error> {
+    grant.require(chat, &["messages:read", "messages:view"])?;
+    if !(1..=100).contains(&view.message_ids.len()) {
+        return Err(Error::Invalid);
+    }
+    let ids = view
+        .message_ids
+        .iter()
+        .map(|v| write::decimal(v))
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+        return Err(Error::Invalid);
+    }
+    let reply = call(
+        app.td.as_ref(),
+        json!({
+            "@type":"viewMessages","chat_id":chat,"message_ids":ids,
+            "source":{"@type":"messageSourceChatHistory"},"force_read":true
+        }),
+    )
+    .await?;
+    if reply["@type"] != "ok" {
+        return Err(Error::Upstream);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

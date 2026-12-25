@@ -38,6 +38,7 @@ request_octogram "$base/chats/$chat/messages?limit=25&kind=audio"
 | `GET /v1/chats/{id}/messages/{mid}/thumbnail` | Available preview image |
 | `POST /v1/chats/{id}/messages/{mid}/media/sign` | Temporary link to one download, stream or thumbnail |
 | `GET /v1/chats/{id}/events` | Server-sent events for one chat |
+| `POST /v1/chats/{id}/viewed` | Report messages actually displayed in chat history |
 | `GET /v1/chats/{id}/sponsors` | [Channel display data and interactions](channel-display.md) |
 
 - For account-wide discovery, pass `limit` (1–100) and `offset` (default 0) to `GET /v1/chats`. Follow `next_offset` until null. Explicit chat lists retain their unpaged default.
@@ -46,6 +47,8 @@ request_octogram "$base/chats/$chat/messages?limit=25&kind=audio"
 - Set `q` to URL-encoded search text and `kind` to `audio`, `voice`, `document`, `photo` or `video`. Omit both for normal history. A text attachment is a document.
 - Message dates are Unix seconds. Plain text is in `text`, attachment descriptions in `caption`. The `media` object contains metadata, never a raw file ID or local path. The [PHP and Node.js clients](../examples/README.md) demonstrate paging and downloading files.
 - `sender` can be a person, a channel or null. A public username permits a `profile_url`. Anonymous posts cannot be traced to the individual behind them. Sender identity in another chat is never resolved by following a forwarded message. `restricted` rows omit content and sender. Rich messages include visible text and button labels. Polls can include answer options, checklists include tasks and dice expose their value. Contact and location messages expose only the kind of content. Unsupported message types use `other`.
+
+Send `{"message_ids":["27","28"]}` to `POST /v1/chats/{id}/viewed` with both `messages:read` and `messages:view` only for visible history items. Supply 1–100 distinct TDLib message IDs. A successful report returns 204 and may advance the account’s Telegram read position and view counts. Never report prefetches, notifications or [sponsored impressions](channel-display.md) here.
 
 ## Retrieve media
 

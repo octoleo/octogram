@@ -35,6 +35,7 @@ OIDC identity needs a separate grant on each account it may access.
 | --- | --- |
 | List allowed chats or read the chat title and type | `chats:read` |
 | Read history, search or fetch one message | `messages:read` |
+| Report visible history items and update read status | `messages:read` and `messages:view` |
 | Download a message attachment, stream it or retrieve a thumbnail | `media:read` |
 | Issue a temporary URL for one of these files | `media:read` and `media:sign` |
 | Send a supported message or reply as the account | `messages:send` |

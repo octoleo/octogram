@@ -73,7 +73,7 @@ fn valid_id(id: i64) -> bool {
     (1..(1_i64 << 53)).contains(&id)
 }
 
-fn decimal(s: &str) -> Result<i64, Error> {
+pub(crate) fn decimal(s: &str) -> Result<i64, Error> {
     s.parse::<i64>()
         .ok()
         .filter(|n| valid_id(*n) && n.to_string() == s)
