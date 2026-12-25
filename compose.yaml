@@ -1,6 +1,6 @@
 services:
   octogram:
-    image: ${OCTOGRAM_IMAGE:-ghcr.io/octoleo/octogram:0.4.0}
+    image: ${OCTOGRAM_IMAGE:-ghcr.io/octoleo/octogram:0.5.0}
     platform: linux/amd64
     restart: unless-stopped
     stop_grace_period: 50s
@@ -22,6 +22,7 @@ services:
       - OCTOGRAM_LISTEN=${OCTOGRAM_LISTEN:-0.0.0.0:8787}
       - OCTOGRAM_MANAGED
       - OCTOGRAM_DEFAULT_ACCOUNT
+      - OCTOGRAM_APPLICATIONS_ORIGIN
       - OCTOGRAM_OIDC_ONLY=${OCTOGRAM_OIDC_ONLY:-false}
       - OCTOGRAM_TDLIB
       - TELEGRAM_API_ID

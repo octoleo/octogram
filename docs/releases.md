@@ -3,8 +3,10 @@
 The [CI workflow](../.github/workflows/ci.yml) runs on pull requests and
 pushes to `main`. To publish, merge a new stable `X.Y.Z` in `Cargo.toml`
 with its updated `Cargo.lock`. Update the OpenAPI version, Compose image,
-`.env.example`, README and Docker examples together. Add the user-facing
-changes to the [release notes](changelog.md).
+`.env.example`, README and installation examples together. Pin the previous
+release image, archive URL and SHA-256 digest in
+[`scripts/test-container.sh`](../scripts/test-container.sh) for the upgrade
+test. Add the user-facing changes to the [release notes](changelog.md).
 CI checks the OpenAPI version and both Compose defaults against Cargo.
 It derives the image tags and package names from the same version.
 
@@ -54,9 +56,9 @@ the tag in advance. GitHub creates it when CI publishes the release.
    HTTPS and two-profile imports with synthetic Telegram accounts.
 2. Build a non-root Linux amd64 image from the tested Trixie package. Run
    `doctor` with the real TDLib, then use a local Telegram fixture to test
-   Compose setup, health, authorized reads and revocation. Replace the
-   previous release container on the same volume and verify databases,
-   tokens, webhooks, pending retries, media and a separate host bind mount.
+   Compose setup, health, authorized reads and revocation. Upgrade single-account
+   and managed installations from the previous release. Verify databases,
+   grants, webhooks, pending retries, media and a separate host bind mount.
    In **Packaged CLI and API**, LiveTest then runs the extracted Noble archive
    with two real Telegram accounts managed by one listener. This step must succeed before staging.
 3. Stage 16 files in a GitHub draft at the tested commit. Each APT suite

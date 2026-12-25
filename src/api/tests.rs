@@ -54,7 +54,8 @@ impl Telegram for Mock {
                 {"@type":"message","id":29,"chat_id":chat}
             ]}),
             "sendMessage" | "editMessageText" => json!({"@type":"message","id":27,"chat_id":chat}),
-            "openChat" | "closeChat" | "deleteMessages" | "setChatTitle" | "banChatMember" => {
+            "viewMessages" | "openChat" | "closeChat" | "deleteMessages" | "setChatTitle"
+            | "banChatMember" => {
                 json!({"@type":"ok"})
             }
             _ => json!({"@type":"error","code":400,"message":"privileged details"}),
@@ -470,4 +471,32 @@ async fn album_route_matches_file_order_authorizes_and_cleans_up() {
         let path = item["document"]["document"]["path"].as_str().unwrap();
         assert!(!std::path::Path::new(path).exists());
     }
+}
+
+#[tokio::test]
+async fn reporting_visible_messages_is_explicit_and_chat_scoped() {
+    let body = r#"{"message_ids":["27"]}"#;
+    for scopes in ["messages:read", "messages:view"] {
+        let f = Fixture::new(scopes);
+        assert_eq!(f.send("POST", "/-7/viewed", body).await.status(), 403);
+        assert!(f.mock.calls.lock().unwrap().is_empty());
+    }
+    let f = Fixture::new("messages:read,messages:view");
+    assert_eq!(f.send("POST", "/-8/viewed", body).await.status(), 403);
+    for bad in [
+        r#"{"message_ids":[]}"#,
+        r#"{"message_ids":["0"]}"#,
+        r#"{"message_ids":["1","1"]}"#,
+    ] {
+        assert_eq!(f.send("POST", "/-7/viewed", bad).await.status(), 400);
+    }
+    assert!(f.mock.calls.lock().unwrap().is_empty());
+    assert_eq!(f.send("POST", "/-7/viewed", body).await.status(), 204);
+    assert_eq!(
+        f.mock.calls.lock().unwrap().as_slice(),
+        &[json!({
+            "@type":"viewMessages","chat_id":-7,"message_ids":[27],
+            "source":{"@type":"messageSourceChatHistory"},"force_read":true
+        })]
+    );
 }

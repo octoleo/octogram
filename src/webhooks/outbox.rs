@@ -283,6 +283,7 @@ fn finish(db: &mut Connection, job: &Job, outcome: Outcome) -> Result<()> {
 struct Queue {
     db: Arc<Mutex<Connection>>,
     socket: PathBuf,
+    device: Option<crate::applications::NotificationGrant>,
 }
 
 impl Queue {
@@ -290,6 +291,7 @@ impl Queue {
         Self {
             db: Arc::new(Mutex::new(db)),
             socket: root.join("receiver.sock"),
+            device: None,
         }
     }
     async fn run<T: Send + 'static>(
@@ -308,7 +310,13 @@ impl Queue {
 
     async fn pending(&self, delivery: &str) -> Result<bool> {
         let id = delivery.to_owned();
+        let device = self.device.clone();
         self.run(move |db| {
+            if let Some(grant) = device {
+                if !grant.active()? {
+                    return Ok(false);
+                }
+            }
             Ok(db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM jobs WHERE delivery=?1)",
                 [id],
@@ -332,7 +340,7 @@ impl Queue {
                 continue;
             }
             let id = key.clone();
-            let Some(job) = self.run(move |db| next(db, &id)).await? else {
+            let Some(mut job) = self.run(move |db| next(db, &id)).await? else {
                 wake.notified().await;
                 continue;
             };
@@ -342,6 +350,9 @@ impl Queue {
                     _=wake.notified()=>{},
                 }
                 continue;
+            }
+            if let Some(grant) = &self.device {
+                job.body = grant.event(&job.body)?;
             }
             let permit = limit.acquire().await?;
             let outcome = self.dispatch(td, hook, &job).await;
@@ -394,7 +405,11 @@ impl Outbox {
         let queue = spawn_blocking(move || -> Result<Queue> {
             let mut db = open(&root)?;
             reconcile(&mut db, &subscriptions, account)?;
-            Ok(Queue::new(&root, db))
+            let mut queue = Queue::new(&root, db);
+            if crate::managed::worker_name().is_some() {
+                queue.device = crate::applications::NotificationGrant::load(&root, account)?;
+            }
+            Ok(queue)
         })
         .await??;
         let mut workers = JoinSet::new();

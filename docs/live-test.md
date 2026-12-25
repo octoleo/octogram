@@ -25,12 +25,16 @@ mkdir -p dist/app
     tar -xzf octogram_*_"${suite}"_amd64.tar.gz -C app)
 dist/app/octogram doctor
 bash tests/cli.sh dist/app/octogram
+node tests/applications.mjs dist/app/octogram
 bash tests/live-workspace.sh dist/app/octogram
 ```
 
-`doctor` checks the bundled TDLib. The two scripts use the real
-binary, CLI, storage and HTTP listeners with a synthetic TDLib. The second
-script checks both accounts, rejects invalid targets before writing, and
+`doctor` checks the bundled TDLib. The scripts use the real
+binary, CLI, storage and HTTP listeners with a synthetic TDLib.
+The Applications suite completes QR and phone sign-in, including QR renewal,
+an incorrect code, email and two-step verification. It checks device proof,
+scope enforcement, token rotation, stream shutdown and independent revocation.
+The last script checks both accounts, rejects invalid targets before writing, and
 checks that a missing or wrong key cannot start a live run. CI runs these
 checks on every pull request with no Telegram secrets. They need Bash, a C
 compiler, jq, curl, PHP with cURL, Node.js 20.11+, util-linux, OpenSSL and GnuPG.
@@ -144,6 +148,23 @@ A release requires a successful live step before staging. A routine PR
 never receives the key. The CLI issues fresh OctoGram grants for each run.
 The encrypted test installation stays unchanged. Recreate it and rotate
 its key if either user signs out or Telegram revokes authorization.
+
+## Applications coverage
+
+The live run registers a key-restricted application in the disposable workspace
+using the existing test app credentials. It checks the public metadata, rejects
+an ordinary API bearer, reaches the phone prompt and obtains a real Telegram
+QR challenge. It cancels both transactions before any number is sent or QR is
+approved. It also checks denial and success of view reporting on a message
+created by the test. It never provisions another Telegram user.
+
+Completing a fresh Telegram login requires a human with an existing account.
+For a private acceptance check, use a separate [Applications](applications.md)
+deployment with one of the same dedicated users outside a CI run. Pair with
+a test installation key, approve the QR on that user's device, confirm a
+permitted history read and a denied action, then revoke the installation.
+Check that only its session disappears in Telegram. Repeat for phone login
+with the account owner's cooperation. Never supply live answers to CI.
 
 ## What a live pass means
 

@@ -1,7 +1,7 @@
 //! The only public socket belongs to the manager. Workers receive HTTP/2
 //! streams over inherited socket pairs, with no ports or filesystem sockets.
 //! The trusted route table selects the transport, never the client's Host.
-use crate::{api, storage, td, Error};
+use crate::{api, applications::Service, storage, td, Error};
 use anyhow::{ensure, Result};
 use axum::{
     body::Body,
@@ -36,6 +36,7 @@ pub(super) type Sender = SendRequest<Body>;
 
 #[derive(Clone)]
 struct Route {
+    device: bool,
     sender: Sender,
     capacity: Arc<Semaphore>,
 }
@@ -45,10 +46,11 @@ pub(super) struct Gateway {
     routes: Arc<RwLock<HashMap<String, Option<Route>>>>,
     desired: Arc<AtomicUsize>,
     default: Option<String>,
+    pub(super) applications: Option<Service>,
 }
 
 impl Gateway {
-    pub(super) fn new(default: Option<String>) -> Result<Self> {
+    pub(super) fn new(default: Option<String>, applications: Option<Service>) -> Result<Self> {
         ensure!(
             default.as_deref().is_none_or(storage::valid_name),
             "Invalid default account"
@@ -57,6 +59,7 @@ impl Gateway {
             routes: Default::default(),
             desired: Default::default(),
             default,
+            applications,
         })
     }
 
@@ -64,8 +67,9 @@ impl Gateway {
         self.desired.store(count, Ordering::Relaxed);
     }
 
-    pub(super) fn route(&self, name: &str, sender: Option<Sender>) {
-        let route = sender.map(|sender| Route {
+    pub(super) fn route(&self, name: &str, sender: Option<(Sender, bool)>) {
+        let route = sender.map(|(sender, device)| Route {
+            device,
             sender,
             // Reserve room for supervisor probes and other accounts' work.
             capacity: Arc::new(Semaphore::new(64)),
@@ -78,12 +82,14 @@ impl Gateway {
     }
 
     pub(super) fn router(&self) -> Result<Router> {
-        api::gateway(
-            Router::new()
-                .route("/healthz", get(health))
-                .fallback(forward)
-                .with_state(self.clone()),
-        )
+        let mut app = Router::new()
+            .route("/healthz", get(health))
+            .fallback(forward)
+            .with_state(self.clone());
+        if let Some(service) = &self.applications {
+            app = app.merge(service.router());
+        }
+        api::gateway(app)
     }
 }
 
@@ -118,16 +124,35 @@ fn target<'a>(uri: &'a Uri, default: Option<&'a str>) -> Result<(&'a str, Uri), 
     Ok((name, dest.parse().map_err(|_| Error::Invalid)?))
 }
 
-async fn forward(State(gateway): State<Gateway>, req: Request) -> Result<Response, Error> {
+async fn forward(State(gateway): State<Gateway>, mut req: Request) -> Result<Response, Error> {
     let (name, uri) = target(req.uri(), gateway.default.as_deref())?;
+    let name = name.to_owned();
+    let device = if req.headers().contains_key("dpop")
+        || req.headers().get(header::AUTHORIZATION).is_some_and(|v| {
+            v.as_bytes()
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"dpop "))
+        }) {
+        let service = gateway.applications.as_ref().ok_or(Error::Unauthorized)?;
+        Some((service.clone(), service.authorize(&name, &mut req).await?))
+    } else {
+        None
+    };
     let worker = gateway
         .routes
         .read()
         .map_err(|_| Error::Unavailable)?
-        .get(name)
-        .ok_or(Error::NotFound)?
+        .get(&name)
+        .ok_or(if device.is_some() {
+            Error::Unavailable
+        } else {
+            Error::NotFound
+        })?
         .clone()
         .ok_or(Error::Unavailable)?;
+    if worker.device != device.is_some() {
+        return Err(Error::Unauthorized);
+    }
     // Rebuild headers rather than forwarding hop-by-hop fields, proxy
     // assertions or cookies. Keep duplicates for the worker's strict checks.
     let permit = worker
@@ -159,6 +184,9 @@ async fn forward(State(gateway): State<Gateway>, req: Request) -> Result<Respons
         .map_err(|_| Error::Unavailable)?
         .map(Body::new);
     *response.version_mut() = parts.version;
+    if let Some((service, access)) = device {
+        response = response.map(|b| service.guard_body(access, b));
+    }
     Ok(response.map(|body| {
         Body::from_stream(body.into_data_stream().map(move |data| {
             // Hold the slot until the stream completes or the client disconnects.

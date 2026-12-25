@@ -22,7 +22,7 @@ mode 0700. It never reads your existing server profile.
 | APT or Arch Linux | `octogram-session-setup octogram "$HOME/octogram-session"` |
 | Checkout with a release build | `bash scripts/session-setup.sh target/release/octogram "$HOME/octogram-session"` |
 | Extracted binary archive | `bash scripts/session-setup.sh ./octogram "$HOME/octogram-session"` |
-| AppImage | `./OctoGram-0.4.0-x86_64.AppImage session-setup "$HOME/octogram-session"` |
+| AppImage | `./OctoGram-0.5.0-x86_64.AppImage session-setup "$HOME/octogram-session"` |
 
 You need Bash, coreutils, OpenSSL, GnuPG, GNU tar and the executable with
 TDLib. Enter your Telegram application ID and hash, phone number, login code

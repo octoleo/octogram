@@ -1,5 +1,5 @@
-//! Local control plane. Never accept account creation, paths, commands or
-//! credentials through the HTTP listener. Each registration pins one identity.
+//! Operator profiles and private, server-named application devices.
+//! Each registration pins one verified Telegram identity.
 mod gateway;
 mod supervisor;
 
@@ -159,7 +159,7 @@ impl Profile {
             .map_err(Into::into)
     }
 
-    fn enable(&self, account_id: i64) -> Result<()> {
+    pub(crate) fn enable(&self, account_id: i64) -> Result<()> {
         save(
             &self.dir,
             "enabled.json",
@@ -255,7 +255,7 @@ impl Profile {
         self.enable(result?)
     }
 
-    async fn remove(&self) -> Result<()> {
+    pub(crate) async fn remove(&self) -> Result<()> {
         match fs::remove_file(self.dir.join("enabled.json")) {
             Ok(()) => File::open(&self.dir)?.sync_all()?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -287,6 +287,10 @@ pub async fn manage(base: &Path, command: Command) -> Result<()> {
         Command::List => {
             let rows: Vec<_> = names(&dir)?
                 .into_iter()
+                .filter(|name| {
+                    !crate::applications::is_device(&dir.join(name))
+                        || dir.join(name).join("enabled.json").exists()
+                })
                 .map(|name| {
                     Profile::open(&dir, &name, false)
                         .and_then(|p| p.status())
@@ -302,6 +306,11 @@ pub async fn manage(base: &Path, command: Command) -> Result<()> {
         | Command::Remove { name } => name,
     };
     let profile = Profile::open(&dir, name, matches!(command, Command::Add { .. }))?;
+    ensure!(
+        !crate::applications::is_device(&profile.dir)
+            || matches!(command, Command::Status { .. } | Command::Restart { .. }),
+        "Use application revoke to disconnect a paired device"
+    );
     let guard = File::open(&profile.dir)?;
     if !matches!(command, Command::Status { .. }) {
         guard

@@ -18,10 +18,11 @@ use sha2::{Digest, Sha256};
 
 // These scopes apply to selected chats. Account-level permissions have
 // separate rules below, including explicit opt-in for the TDLib client.
-const SCOPES: &[&str] = &[
+pub(crate) const SCOPES: &[&str] = &[
     "chats:read",
     "chats:manage",
     "messages:read",
+    "messages:view",
     "messages:send",
     "messages:forward",
     "bots:send",
@@ -34,7 +35,7 @@ const SCOPES: &[&str] = &[
     "members:manage",
     "sponsors:report",
 ];
-const ACCOUNT_SCOPES: &[&str] = &["chats:create", "tdlib:client"];
+pub(crate) const ACCOUNT_SCOPES: &[&str] = &["chats:create", "tdlib:client"];
 
 /// Telegram login and third-party verification codes are never delegated.
 pub(crate) fn service_chat(id: i64) -> bool {
@@ -187,7 +188,7 @@ impl Grant {
         })
     }
 
-    fn validate(&self, account_id: i64) -> Result<()> {
+    pub(crate) fn validate(&self, account_id: i64) -> Result<()> {
         ensure!(
             self.account_id == account_id,
             "Grant belongs to another account"
@@ -374,6 +375,10 @@ impl Store {
             expires,
         };
         self.issue_grant(name, &grant)
+    }
+
+    pub(crate) fn bind_device(&self, name: &str, grant: &Grant, token: &str) -> Result<()> {
+        self.save(name, grant, Some(&Sha256::digest(token.as_bytes())), None)
     }
 
     fn issue_grant(&self, name: &str, grant: &Grant) -> Result<String> {

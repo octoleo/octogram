@@ -57,6 +57,7 @@ jobs:
           bash tests/cli.sh
           bash tests/session.sh
           bash tests/managed.sh
+          node tests/applications.mjs
           bash tests/live-workspace.sh
           bash tests/storage.sh
           sudo apt-get install -y gocryptfs
@@ -284,6 +285,7 @@ jobs:
           bash tests/cli.sh dist/app/octogram
           bash tests/session.sh dist/app/octogram
           bash tests/managed.sh dist/app/octogram
+          node tests/applications.mjs dist/app/octogram
           bash tests/live-workspace.sh dist/app/octogram
       - name: Obtain the encrypted test file if supplied by URL
         if: >-

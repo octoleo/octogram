@@ -140,6 +140,64 @@ async fn rejects_wrong_claims_expiry_future_and_missing_scope() {
 }
 
 #[tokio::test]
+async fn pairing_requires_the_registered_client_and_explicit_provider_scope() -> Result<()> {
+    let oidc = provider();
+    let mut payload = claims();
+    payload["scope"] = json!("openid applications:pair");
+    let token = sign("at+jwt", "test", &payload);
+    oidc.verify_pairing(&token, "terminal").await?;
+    for client in ["other", "Terminal", "*"] {
+        assert!(oidc.verify_pairing(&token, client).await.is_err());
+    }
+
+    for (field, value) in [
+        ("scope", json!("messages:read")),
+        ("scope", json!("*")),
+        ("scope", json!("applications:*")),
+        ("scope", json!("applications:pairing")),
+        ("client_id", Value::Null),
+        ("iss", json!("https://other.example")),
+        ("aud", json!("other")),
+        ("exp", json!(get_current_timestamp())),
+        ("cnf", json!({"jkt":"bound"})),
+    ] {
+        let mut wrong = payload.clone();
+        wrong[field] = value;
+        let token = sign("at+jwt", "test", &wrong);
+        assert!(
+            oidc.verify_pairing(&token, "terminal").await.is_err(),
+            "accepted {field}"
+        );
+    }
+    let id_token = sign("JWT", "test", &payload);
+    assert!(oidc.verify_pairing(&id_token, "terminal").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn application_pairing_and_chat_grants_are_independent() -> Result<()> {
+    let oidc = provider();
+    let dir = tempfile::tempdir()?;
+    crate::config::pin_account(dir.path(), 7)?;
+    let store = crate::access::Store::open(dir.path())?;
+    assert!(grant_alice(&store, "applications:pair").is_err());
+    grant_alice(&store, "messages:read")?;
+    let ordinary = sign("at+jwt", "test", &claims());
+    assert!(oidc.verify_pairing(&ordinary, "terminal").await.is_err());
+    let mut payload = claims();
+    payload["scope"] = json!("applications:pair");
+    let token = sign("at+jwt", "test", &payload);
+    oidc.verify_pairing(&token, "terminal").await?;
+    let grant = crate::auth::authenticate(&store, Some(&oidc), &token, true)
+        .await
+        .ok()
+        .context("missing existing grant")?;
+    assert!(grant.scopes.is_empty());
+    assert!(grant.require(-100123, &["messages:read"]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn refresh_backoff_never_permits_an_expired_key_set() {
     let mut oidc = provider();
     let cache = oidc.keys.get_mut();

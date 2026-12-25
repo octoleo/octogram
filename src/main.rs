@@ -1,6 +1,7 @@
 //! One TDLib process per signed-in user, with an optional shared HTTP listener.
 mod access;
 mod api;
+mod applications;
 mod auth;
 mod bot;
 mod bridge;
@@ -91,6 +92,19 @@ enum Command {
         #[command(subcommand)]
         command: managed::Command,
     },
+    /// Register applications and manage devices on the shared listener.
+    Application {
+        #[command(subcommand)]
+        command: applications::Command,
+    },
+    #[command(hide = true)]
+    PairWorker {
+        device: String,
+        #[arg(long)]
+        qr: bool,
+        #[arg(long)]
+        logout: bool,
+    },
     // Workers have only a private full-duplex channel inherited from the manager.
     #[command(hide = true)]
     Worker {
@@ -142,7 +156,10 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    if matches!(cli.command, Command::Worker { .. }) {
+    if matches!(
+        cli.command,
+        Command::Worker { .. } | Command::PairWorker { .. }
+    ) {
         // Avoid creating a full host-sized thread pool per account.
         builder.worker_threads(2);
     }
@@ -160,6 +177,10 @@ fn main() -> Result<()> {
     let mut _lease = None;
     if let Some(name) = cli.managed_account.as_deref() {
         let profile = managed::Profile::existing(&base, name)?;
+        ensure!(
+            !applications::is_device(&base.join("managed").join(name)),
+            "Use application commands for a paired device"
+        );
         match cli.command {
             Command::Token { .. } | Command::Webhook { .. } => profile.verify_identity()?,
             Command::Setup | Command::Login | Command::Chats { .. } => {
@@ -174,6 +195,17 @@ fn main() -> Result<()> {
         base = profile.state()?;
     }
     match cli.command {
+        Command::Application { command } => {
+            ensure!(
+                cli.account.is_none(),
+                "Applications require the managed state directory"
+            );
+            return applications::manage(&base, command);
+        }
+        Command::PairWorker { device, qr, logout } => {
+            ensure!(cli.account.is_none(), "Unexpected profile selector");
+            return runtime.block_on(applications::worker(&base, &device, qr, logout));
+        }
         Command::Account { command } => {
             ensure!(
                 cli.account.is_none(),
@@ -296,7 +328,14 @@ async fn execute(command: Command, state: Option<&storage::Storage>) -> Result<(
         interactive || !state.signed_out()?,
         "Telegram signed out. Run octogram setup to authorize this profile again."
     );
-    let credentials = config::credentials(&root, matches!(command, Command::Setup))?;
+    let credentials = match &command {
+        Command::Worker { .. } => applications::worker_credentials(&root)?,
+        _ => None,
+    };
+    let credentials = match credentials {
+        Some(c) => c,
+        None => config::credentials(&root, matches!(command, Command::Setup))?,
+    };
     let td =
         Arc::new(td::Td::connect(&root, credentials, interactive, state.revoke.clone()).await?);
     let result = tokio::select! {
@@ -314,17 +353,7 @@ async fn run_connected(
     cmd: Command,
     provider: Option<oidc::Oidc>,
 ) -> Result<()> {
-    let me = call(td.as_ref(), json!({"@type":"getMe"}))
-        .await
-        .map_err(|_| anyhow::anyhow!("Could not verify Telegram account"))?;
-    ensure!(
-        me["type"]["@type"] == "userTypeRegular",
-        "A regular Telegram user account is required"
-    );
-    config::pin_account(
-        &root,
-        me["id"].as_i64().context("Missing Telegram user ID")?,
-    )?;
+    config::pin_account(&root, td.verified_user().await?)?;
     match cmd {
         Command::Setup | Command::Login => {}
         Command::Chats { limit } => list_chats(td.as_ref(), limit).await?,

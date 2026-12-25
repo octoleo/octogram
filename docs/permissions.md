@@ -1,8 +1,11 @@
 # Choose the smallest grant that works
 
 Each OctoGram account has its own Telegram identity, grants and state.
-Applications receive bearer tokens. They never need the user's Telegram
-session, database key, phone number, API hash or login codes.
+A backend with a CLI or OIDC bearer token never needs the Telegram session,
+database key, phone number, API hash or login codes. For user-initiated
+sign-in, [Applications](applications.md) exchange QR or phone challenges
+for device-bound credentials. OctoGram applies the same chat and action
+checks after sign-in. Each installation has an independent revocation path.
 
 ## Choose the account before issuing a grant
 
@@ -35,6 +38,7 @@ OIDC identity needs a separate grant on each account it may access.
 | --- | --- |
 | List allowed chats or read the chat title and type | `chats:read` |
 | Read history, search or fetch one message | `messages:read` |
+| Report visible history items and update read status | `messages:read` and `messages:view` |
 | Download a message attachment, stream it or retrieve a thumbnail | `media:read` |
 | Issue a temporary URL for one of these files | `media:read` and `media:sign` |
 | Send a supported message or reply as the account | `messages:send` |

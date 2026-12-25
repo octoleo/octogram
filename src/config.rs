@@ -63,7 +63,7 @@ pub(crate) fn read_private(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn save_new(root: &Path, name: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn save_new(root: &Path, name: &str, data: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;

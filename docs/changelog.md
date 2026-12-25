@@ -1,5 +1,22 @@
 # OctoGram release notes
 
+## 0.5.0
+
+- Register [Applications](applications.md) locally and choose the actions
+  and chats each one can access. Pairing is optional and requires managed mode.
+  Choose public registration, pre-approved device keys or an [OAuth gate](oidc.md#require-oauth-approval-for-application-pairing).
+- Let people sign in to existing Telegram accounts by QR code or phone.
+  Clients present the prompts and collect consent. OctoGram keeps the Telegram
+  credentials and session on the server.
+- Use the existing REST routes with per-device proof of key possession and
+  rotating credentials. Revoke one device without signing out the other devices.
+- Offer signed event notifications to operator-approved HTTPS receivers.
+  The client can opt in when pairing. Existing live event streams remain available.
+- Report visible messages through `POST /v1/chats/{id}/viewed` with
+  `messages:read` and `messages:view`. Existing 0.4.0 tokens keep their original
+  scopes, including tokens issued with `--all-scopes`. Grant the new scope
+  explicitly to enable view reporting.
+
 ## 0.4.0
 
 - Run [multiple accounts](managed.md) on one port in a single container or
