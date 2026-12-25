@@ -19,6 +19,15 @@ use std::{
 };
 
 const MARKER: &str = ".octogram-revoked";
+const SIGNED_OUT: &str = ".octogram-signed-out";
+
+// Keep a durable tombstone outside the encrypted volume. A service restart
+// must never replay an old bootstrap bundle after confirmed device logout.
+fn finish_logout(dir: &Path) -> Result<()> {
+    fs::rename(dir.join(MARKER), dir.join(SIGNED_OUT))?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
 
 pub struct Revocation {
     dir: PathBuf,
@@ -67,6 +76,14 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Storage {
+    pub fn account_root(&self) -> Result<PathBuf> {
+        crate::session::active(&self.root)
+    }
+
+    pub fn signed_out(&self) -> Result<bool> {
+        Ok(self.revoke.dir.join(SIGNED_OUT).try_exists()?)
+    }
+
     pub fn open(base: PathBuf, name: Option<&str>, initialize: bool) -> Result<Self> {
         let (root, dir, vault) = if let Some(name) = name {
             ensure!(
@@ -129,7 +146,8 @@ impl Storage {
 
 // Never recursively delete an operator-supplied directory. Legacy directories
 // can contain unrelated files or sibling named accounts.
-fn clean_known(dir: &Path) -> Result<()> {
+fn clean_known(base: &Path) -> Result<()> {
+    let dir = crate::session::active(base)?;
     for file in [
         "credentials.json",
         "webhooks.json",
@@ -144,7 +162,7 @@ fn clean_known(dir: &Path) -> Result<()> {
             }
         }
     }
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -161,9 +179,8 @@ fn clean_known(dir: &Path) -> Result<()> {
             }
         }
     }
-    remove_file(&dir.join(MARKER))?;
     File::open(dir)?.sync_all()?;
-    Ok(())
+    finish_logout(base)
 }
 
 fn remove_file(path: &Path) -> Result<()> {
@@ -336,9 +353,7 @@ impl Vault {
         File::open(self.key.parent().unwrap())?.sync_all()?;
         self.unmount()?;
         fs::remove_dir_all(&self.cipher)?;
-        remove_file(&self.dir.join(MARKER))?;
-        File::open(&self.dir)?.sync_all()?;
-        Ok(())
+        finish_logout(&self.dir)
     }
 
     fn release(&mut self, revoke: bool) -> Result<()> {

@@ -11,6 +11,7 @@ mod events;
 mod media;
 mod oidc;
 mod read;
+mod session;
 mod sponsor;
 mod storage;
 mod td;
@@ -56,6 +57,11 @@ enum Command {
     Login,
     /// Verify that TDLib loads and responds, without accessing any account.
     Doctor,
+    /// Probe the local HTTP service without loading TDLib or opening account state.
+    Healthcheck {
+        #[arg(long, env = "OCTOGRAM_LISTEN", default_value = "127.0.0.1:8787")]
+        listen: SocketAddr,
+    },
     /// List the account's main and archived chat IDs as JSON. Stop the server first.
     Chats {
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10000))]
@@ -83,12 +89,37 @@ enum Command {
         /// Reject locally issued tokens, even if an unexpired grant exists.
         #[arg(long, env = "OCTOGRAM_OIDC_ONLY")]
         oidc_only: bool,
+        #[command(flatten)]
+        session: session::Import,
     },
 }
 
 fn main() -> Result<()> {
+    // Replace the container shell's private umask and empty-setting handling.
+    // SAFETY: startup is single threaded, before Tokio and native libraries.
+    unsafe { libc::umask(0o077) };
+    for key in [
+        "TELEGRAM_API_ID",
+        "TELEGRAM_API_HASH",
+        "OCTOGRAM_DB_KEY",
+        "OCTOGRAM_TDLIB",
+        "OCTOGRAM_OIDC_ISSUER",
+        "OCTOGRAM_OIDC_AUDIENCE",
+        "OCTOGRAM_OIDC_CLIENT_ID",
+        "OCTOGRAM_SESSION_FILE",
+        "OCTOGRAM_SESSION_URL",
+        "OCTOGRAM_SESSION_KEY_FILE",
+        "OCTOGRAM_SESSION_PROFILE",
+    ] {
+        if env::var_os(key).is_some_and(|s| s.is_empty()) {
+            env::remove_var(key);
+        }
+    }
     let cli = Cli::parse();
     let runtime = tokio::runtime::Runtime::new()?;
+    if let Command::Healthcheck { listen } = cli.command {
+        return runtime.block_on(healthcheck(listen));
+    }
     if matches!(
         cli.command,
         Command::Capabilities | Command::Doctor | Command::OidcLogin { .. }
@@ -96,13 +127,36 @@ fn main() -> Result<()> {
         return runtime.block_on(execute(cli.command, None));
     }
     let base = config::private_dir(cli.state_dir)?;
-    let interactive = matches!(cli.command, Command::Setup | Command::Login);
-    let state = storage::Storage::open(base, cli.account.as_deref(), interactive)?;
+    let initialize = matches!(cli.command, Command::Setup | Command::Login)
+        || matches!(&cli.command, Command::Serve { session, .. } if session.enabled());
+    let state = storage::Storage::open(base, cli.account.as_deref(), initialize)?;
     let result = runtime.block_on(execute(cli.command, Some(&state)));
     // Drop connections and join blocking SQLite work before unmount or purge.
     drop(runtime);
     state.finish()?;
     result
+}
+
+async fn healthcheck(listen: SocketAddr) -> Result<()> {
+    let host = if listen.is_ipv4() {
+        "127.0.0.1"
+    } else {
+        "[::1]"
+    };
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(3))
+        .build()?
+        .get(format!("http://{host}:{}/healthz", listen.port()))
+        .send()
+        .await?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK
+            && response.json::<Value>().await?["status"] == "ready",
+        "OctoGram is not ready"
+    );
+    Ok(())
 }
 
 async fn execute(command: Command, state: Option<&storage::Storage>) -> Result<()> {
@@ -139,7 +193,10 @@ async fn execute(command: Command, state: Option<&storage::Storage>) -> Result<(
     }
 
     let state = state.context("Missing account state")?;
-    let root = state.root.clone();
+    if let Command::Serve { session, .. } = &command {
+        session.install(state).await?;
+    }
+    let root = state.account_root()?;
     if let Command::Token { command } = command {
         return access::manage(&root, command);
     }
@@ -181,7 +238,9 @@ async fn run_connected(
             println!("Signed in. Run 'octogram chats' to find chat IDs, then 'octogram serve'.");
         }
         Command::Chats { limit } => list_chats(td.as_ref(), limit).await?,
-        Command::Serve { listen, oidc_only } => {
+        Command::Serve {
+            listen, oidc_only, ..
+        } => {
             // TDLib can satisfy getMe from disk. Before opening the listener or
             // draining old jobs, wait for an authenticated server round trip
             // through TDLib. Only its logout update authorizes erasure.

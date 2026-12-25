@@ -1,0 +1,24 @@
+# scripts/package-arch.sh sets both values in the published PKGBUILD.
+pkgname=octogram
+pkgver=${OCTOGRAM_VERSION:?Run scripts/package-arch.sh to prepare the release recipe}
+pkgrel=1
+pkgdesc='Scoped HTTP access to a Telegram user account via TDLib'
+arch=('x86_64')
+url='https://github.com/octoleo/octogram'
+license=('Apache-2.0' 'BSL-1.0')
+depends=('bash' 'ca-certificates' 'coreutils' 'glibc' 'gnupg' 'libgcc' 'libstdc++' 'openssl' 'tar' 'zlib')
+optdepends=('gocryptfs: named encrypted accounts')
+# Repackage the exact tested binaries, without creating a second debug package.
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/octogram_${pkgver}_debian13_amd64.tar.gz")
+sha256sums=("${OCTOGRAM_ARCHIVE_SHA256:?Missing release archive digest}")
+
+package() {
+    install -Dm755 octogram "$pkgdir/usr/bin/octogram"
+    install -Dm755 scripts/session-setup.sh "$pkgdir/usr/bin/octogram-session-setup"
+    install -Dm755 lib/libtdjson.so "$pkgdir/usr/lib/octogram/libtdjson.so"
+    install -Dm644 packaging/octogram.service "$pkgdir/usr/lib/systemd/user/octogram.service"
+    install -Dm644 -t "$pkgdir/usr/share/licenses/octogram" LICENSE LICENSE_1_0.txt
+    install -Dm644 README.md "$pkgdir/usr/share/doc/octogram/README.md"
+    cp -R docs examples "$pkgdir/usr/share/doc/octogram/"
+}

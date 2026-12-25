@@ -40,6 +40,10 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup component add rustfmt clippy
+      - name: Check the public Arch registry key
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+        run: bash scripts/publish-vdm-arch.sh --probe
       - name: Exercise local and provider access, TDLib mappings and REST routes
         run: |
           bash scripts/check-schema.sh
@@ -47,20 +51,24 @@ jobs:
           bash -n scripts/live-setup.sh
           bash -n scripts/live-test.sh
           node --check tests/live.mjs
-          cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo build --locked
           bash tests/cli.sh
+          bash tests/session.sh
           bash tests/live-workspace.sh
           bash tests/storage.sh
           sudo apt-get install -y gocryptfs
           bash tests/storage.sh --encrypted
           bash tests/apt.sh
+          bash tests/arch-registry.sh
           bash tests/github.sh
           php -l examples/feed.php
           node --check examples/feed.mjs
           cargo package --locked --no-verify
+      - name: Check Rust formatting
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all --check
 
   package:
     name: Build ${{ matrix.suite }} amd64
@@ -117,6 +125,44 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  portable:
+    name: Build and install ${{ matrix.format }}
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {format: arch, suite: debian13}
+          - {format: appimage, suite: ubuntu24.04}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: octogram-${{ matrix.suite }}-amd64
+          path: dist
+      - name: Package and install in a clean Arch Linux container
+        if: matrix.format == 'arch'
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work archlinux:base-devel bash -euc '
+            pacman -Syu --noconfirm --needed base-devel gnupg tar ca-certificates openssl zlib
+            bash scripts/package-arch.sh'
+      - name: Build and check the portable AppImage
+        if: matrix.format == 'appimage'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools patchelf
+          bash scripts/package-appimage.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: octogram-${{ matrix.format }}-amd64
+          path: dist/${{ matrix.format }}/*
+          if-no-files-found: error
+          compression-level: 0
+
   container:
     name: Build and test Docker and Compose
     needs: package
@@ -128,22 +174,24 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: octogram-ubuntu24.04-amd64
+          name: octogram-debian13-amd64
           path: dist
-      - name: Build the image from the tested Noble package and exercise the service
+      - name: Build the image from the tested Trixie package and exercise the service
         shell: bash
         run: |
           version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
           image=ghcr.io/octoleo/octogram
           test "$(docker compose config --images)" = "$image:$version"
           test "$(docker compose --env-file .env.example config --images)" = "$image:$version"
+          docker build --target slim --provenance=false --build-arg VERSION="$version" -t octogram:slim .
           docker build --provenance=false --build-arg VERSION="$version" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$image:$version" -t "$image:v$version" -t "$image:latest" .
           bash scripts/test-container.sh "$image:$version" "$version"
           mkdir docker-release
           cd docker-release
           file="octogram_${version}_linux_amd64.docker.tar.gz"
-          docker image save "$image:$version" "$image:v$version" "$image:latest" | gzip -1n > "$file"
+          docker image save "$image:$version" "$image:v$version" "$image:latest" | gzip -9n > "$file"
+          echo "Docker archive $(stat -c %s "$file") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
           sha256sum "$file" > SHA256SUMS-docker
           docker image rm "$image:$version" "$image:v$version" "$image:latest"
           docker image load --input "$file"
@@ -159,7 +207,7 @@ jobs:
 
   release_plan:
     name: Check release version
-    needs: [test, container]
+    needs: [test, container, portable]
     if: >-
       github.repository == 'octoleo/octogram' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
@@ -202,9 +250,9 @@ jobs:
 
   workspace:
     name: Packaged CLI and API
-    needs: [test, container, release_plan]
+    needs: [test, container, portable, release_plan]
     if: >-
-      !cancelled() && needs.test.result == 'success' && needs.container.result == 'success' &&
+      !cancelled() && needs.test.result == 'success' && needs.portable.result == 'success' && needs.container.result == 'success' &&
       (needs.release_plan.result == 'success' || needs.release_plan.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 22
@@ -231,6 +279,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y jq php-cli php-curl
           bash tests/cli.sh dist/app/octogram
+          bash tests/session.sh dist/app/octogram
           bash tests/live-workspace.sh dist/app/octogram
       - name: Obtain the encrypted test file if supplied by URL
         if: >-
@@ -272,6 +321,7 @@ jobs:
     outputs:
       noble: ${{ steps.stage.outputs.noble }}
       resolute: ${{ steps.stage.outputs.resolute }}
+      trixie: ${{ steps.stage.outputs.trixie }}
       digest: ${{ steps.stage.outputs.digest }}
       container: ${{ steps.stage.outputs.container }}
     steps:
@@ -294,11 +344,13 @@ jobs:
           verify() {
             (
               cd "$1"
-              test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" = 8
+              test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" = 16
               sha256sum "octogram_${VERSION}_linux_amd64.docker.tar.gz" | cmp - SHA256SUMS-docker
-              for ubuntu in 24.04 26.04; do
-                name="octogram_${VERSION}_ubuntu${ubuntu}_amd64"
-                sha256sum "$name.deb" "$name.tar.gz" | cmp - "SHA256SUMS-ubuntu$ubuntu"
+              sha256sum "octogram-$VERSION-1-x86_64.pkg.tar.zst" PKGBUILD | cmp - SHA256SUMS-arch
+              sha256sum "OctoGram-$VERSION-x86_64.AppImage" | cmp - SHA256SUMS-appimage
+              for suite in ubuntu24.04 ubuntu26.04 debian13; do
+                name="octogram_${VERSION}_${suite}_amd64"
+                sha256sum "$name.deb" "$name.tar.gz" | cmp - "SHA256SUMS-$suite"
               done
             )
           }
@@ -307,7 +359,7 @@ jobs:
             jq -c --arg tag "$tag" '.[] | select(.tag_name == $tag)')
           if [[ -z $record ]]; then
             gh release create "$tag" --draft --target "$GITHUB_SHA" --generate-notes \
-              --title "OctoGram $VERSION" candidate/*.deb candidate/*.tar.gz candidate/SHA256SUMS-*
+              --title "OctoGram $VERSION" candidate/*
           elif [[ $(jq -r .draft <<<"$record") == true ]]; then
             test "$(jq -r .target_commitish <<<"$record")" = "$GITHUB_SHA"
           else
@@ -322,6 +374,7 @@ jobs:
           {
             echo "noble=$(sha256sum -- *ubuntu24.04_amd64.deb | cut -d' ' -f1)"
             echo "resolute=$(sha256sum -- *ubuntu26.04_amd64.deb | cut -d' ' -f1)"
+            echo "trixie=$(sha256sum -- *debian13_amd64.deb | cut -d' ' -f1)"
             echo "container=$(sha256sum -- *.docker.tar.gz | cut -d' ' -f1)"
             echo "digest=$(sha256sum -- * | sha256sum | cut -d' ' -f1)"
           } >> "$GITHUB_OUTPUT"
@@ -330,12 +383,14 @@ jobs:
           VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
           VDM_PACKAGES_USER: ${{ vars.VDM_PACKAGES_USER }}
           VDM_PACKAGES_TOKEN: ${{ secrets.VDM_PACKAGES_TOKEN }}
-        run: bash scripts/publish-vdm-debs.sh octogram "v$VERSION" release verified
+        run: |
+          bash scripts/publish-vdm-debs.sh octogram "v$VERSION" release verified
+          bash scripts/publish-vdm-arch.sh octogram "v$VERSION" release verified
 
   verify_apt:
-    name: Install the signed Ubuntu ${{ matrix.ubuntu }} package
+    name: Install the signed ${{ matrix.suite }} package
     needs: [release_plan, publish_vdm]
-    runs-on: ubuntu-${{ matrix.ubuntu }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -343,10 +398,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - ubuntu: '24.04'
+          - suite: noble
+            runner: ubuntu-24.04
             digest: ${{ needs.publish_vdm.outputs.noble }}
-          - ubuntu: '26.04'
+          - suite: resolute
+            runner: ubuntu-26.04
             digest: ${{ needs.publish_vdm.outputs.resolute }}
+          - suite: trixie
+            runner: ubuntu-24.04
+            digest: ${{ needs.publish_vdm.outputs.trixie }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -358,18 +418,15 @@ jobs:
           VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
         shell: bash
         run: |
-          sudo env VDM_PACKAGES_URL="$VDM_PACKAGES_URL" bash scripts/configure-vdm-apt.sh
-          sudo apt-get -o APT::Update::Error-Mode=any update
-          test "$(LC_ALL=C apt-cache policy octogram | awk '$1 == "Candidate:" { print $2 }')" = "$VERSION"
-          mkdir downloaded
-          (cd downloaded && apt-get download "octogram=$VERSION")
-          test "$(sha256sum downloaded/*.deb | cut -d' ' -f1)" = "$EXPECTED"
-          sudo apt-get install -y --no-install-recommends "octogram=$VERSION"
-          test "$(octogram --version)" = "octogram $VERSION"
-          octogram --state-dir "$RUNNER_TEMP/installed" doctor
-          test "$(octogram --state-dir "$RUNNER_TEMP/installed" token list)" = '[]'
-          sudo apt-get purge -y octogram
-          test ! -e /usr/bin/octogram
+          if [[ ${{ matrix.suite }} == trixie ]]; then
+            docker run --rm -v "$PWD:/work:ro" -e VERSION -e EXPECTED -e VDM_PACKAGES_URL \
+              debian:trixie-slim bash -euc '
+                apt-get update
+                apt-get install -y --no-install-recommends ca-certificates curl gpg
+                bash /work/scripts/verify-apt.sh'
+          else
+            sudo --preserve-env=VDM_PACKAGES_URL,VERSION,EXPECTED bash scripts/verify-apt.sh
+          fi
 
   release:
     name: Publish the verified GitHub release
@@ -412,10 +469,10 @@ jobs:
 
   crates_io:
     name: Publish and verify the Rust crate
-    needs: [test, container, release]
+    needs: [test, container, portable, release]
     if: >-
       github.repository == 'octoleo/octogram' && github.ref == 'refs/heads/main' &&
-      !cancelled() && needs.test.result == 'success' && needs.container.result == 'success' &&
+      !cancelled() && needs.test.result == 'success' && needs.portable.result == 'success' && needs.container.result == 'success' &&
       (needs.release.result == 'success' ||
        (github.event_name == 'workflow_dispatch' && inputs.crates_io && !inputs.publish))
     runs-on: ubuntu-24.04

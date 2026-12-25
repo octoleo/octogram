@@ -101,9 +101,25 @@ pub fn credentials(root: &Path, setup: bool) -> Result<Credentials> {
     } else {
         serde_json::Value::Null
     };
+    parse_credentials(&values, true)
+}
+
+/// Check the bundle itself before publication, independently of environment overrides.
+pub fn validate_bundle(root: &Path) -> Result<()> {
+    let saved = read_private(&root.join("credentials.json"))?.context("Missing credentials")?;
+    let credentials = parse_credentials(&serde_json::from_str(&saved)?, false)?;
+    ensure!(
+        credentials.hash.len() == 32 && credentials.hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid Telegram API hash"
+    );
+    Ok(())
+}
+
+fn parse_credentials(values: &serde_json::Value, overrides: bool) -> Result<Credentials> {
     let get = |name: &str| -> Result<String> {
         let value = env::var(name)
             .ok()
+            .filter(|_| overrides)
             .or_else(|| values[name].as_str().map(str::to_owned))
             .context(
                 "Run octogram setup first or supply all Telegram settings in the environment",

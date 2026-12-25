@@ -17,9 +17,11 @@ tag="v$VERSION"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 files=("octogram_${VERSION}_linux_amd64.docker.tar.gz" SHA256SUMS-docker)
-for ubuntu in 24.04 26.04; do
-    name="octogram_${VERSION}_ubuntu${ubuntu}_amd64"
-    files+=("$name.deb" "$name.tar.gz" "SHA256SUMS-ubuntu$ubuntu")
+files+=("octogram-$VERSION-1-x86_64.pkg.tar.zst" PKGBUILD SHA256SUMS-arch)
+files+=("OctoGram-$VERSION-x86_64.AppImage" SHA256SUMS-appimage)
+for suite in ubuntu24.04 ubuntu26.04 debian13; do
+    name="octogram_${VERSION}_${suite}_amd64"
+    files+=("$name.deb" "$name.tar.gz" "SHA256SUMS-$suite")
 done
 names=$(printf '%s\n' "${files[@]}" | jq -Rsc 'split("\n")[:-1] | sort')
 

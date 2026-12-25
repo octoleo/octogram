@@ -1,51 +1,55 @@
 # syntax=docker/dockerfile:1
-FROM ubuntu:24.04
+# Test and install exactly the same package that goes to Debian users.
+FROM debian:trixie-slim AS slim
+ARG VERSION
+RUN --mount=type=bind,source=dist,target=/packages <<'BUILD'
+set -eu
+: "${VERSION:?Pass the release version with --build-arg VERSION}"
+cd /packages
+deb="octogram_${VERSION}_debian13_amd64.deb"
+test "$(dpkg --print-architecture)" = amd64
+sha256sum "$deb" | grep -Fxf - SHA256SUMS-debian13
+test "$(dpkg-deb -f "$deb" Package)" = octogram
+test "$(dpkg-deb -f "$deb" Version)" = "$VERSION"
+test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gpg tar "./$deb"
+rm -rf /var/lib/apt/lists/*
+BUILD
+
+# Only the runtime files enter the final layer. Include TDLib explicitly as
+# OctoGram loads it dynamically. Keep the loader at its ELF interpreter path.
+FROM slim AS runtime
+RUN <<'STAGE'
+set -eu
+mkdir -p /runtime/etc
+install -d -m 1777 /runtime/tmp
+install -d -m 0700 -o 10001 -g 10001 /runtime/var/lib/octogram /runtime/var/lib/octogram/state
+printf 'octogram:x:10001:10001::/var/lib/octogram:/sbin/nologin\n' > /runtime/etc/passwd
+printf 'octogram:x:10001:\n' > /runtime/etc/group
+set -- /usr/bin/octogram /usr/lib/octogram/libtdjson.so /usr/bin/gpg /usr/bin/tar
+ldd "$@" > /tmp/libraries
+! grep -q 'not found' /tmp/libraries || exit 1
+awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// && $2 ~ /^\(/ {print $1}' /tmp/libraries | sort -u > /tmp/files
+cp -L --parents "$@" $(cat /tmp/files) /etc/nsswitch.conf /etc/ssl/certs/ca-certificates.crt /runtime/
+# Keep third-party notices alongside the software.
+cp -L --parents /usr/share/doc/*/copyright /usr/share/common-licenses/* /runtime/
+STAGE
+
+FROM scratch
 ARG VERSION
 LABEL org.opencontainers.image.title="OctoGram" \
       org.opencontainers.image.source="https://github.com/octoleo/octogram" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}"
-
-# Use the same tested binary and TDLib as the Noble package. Neither the
-# package archive nor the build toolchain needs to occupy an image layer.
-RUN --mount=type=bind,source=dist,target=/packages \
-    set -eu; \
-    : "${VERSION:?Pass the release version with --build-arg VERSION}"; \
-    cd /packages; \
-    deb="octogram_${VERSION}_ubuntu24.04_amd64.deb"; \
-    test "$(dpkg --print-architecture)" = amd64; \
-    sha256sum "$deb" | grep -Fxf - SHA256SUMS-ubuntu24.04; \
-    test "$(dpkg-deb -f "$deb" Package)" = octogram; \
-    test "$(dpkg-deb -f "$deb" Version)" = "$VERSION"; \
-    test "$(dpkg-deb -f "$deb" Architecture)" = amd64; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl "./$deb"; \
-    rm -rf /var/lib/apt/lists/*; \
-    groupadd --gid 10001 octogram; \
-    useradd --uid 10001 --gid 10001 --no-create-home --no-log-init --home-dir /var/lib/octogram \
-        --shell /usr/sbin/nologin octogram; \
-    install -d -m 0700 -o 10001 -g 10001 /var/lib/octogram /var/lib/octogram/state
-
-# Empty optional settings must not override the wizard, a saved credential,
-# or TDLib discovery. Exec keeps SIGTERM delivery and the CLI exit status.
-COPY --chmod=0755 <<'ENTRY' /usr/local/bin/octogram-entrypoint
-#!/bin/sh
-set -eu
-umask 077
-for key in TELEGRAM_API_ID TELEGRAM_API_HASH OCTOGRAM_DB_KEY OCTOGRAM_TDLIB \
-           OCTOGRAM_OIDC_ISSUER OCTOGRAM_OIDC_AUDIENCE OCTOGRAM_OIDC_CLIENT_ID; do
-    [ -n "$(printenv "$key")" ] || unset "$key"
-done
-exec /usr/bin/octogram "$@"
-ENTRY
-
-ENV HOME=/var/lib/octogram \
+COPY --from=runtime /runtime/ /
+ENV PATH=/usr/bin \
+    HOME=/var/lib/octogram \
     OCTOGRAM_STATE_DIR=/var/lib/octogram/state \
     OCTOGRAM_LISTEN=0.0.0.0:8787
 USER 10001:10001
 EXPOSE 8787/tcp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD curl --disable --noproxy '*' --fail --silent --show-error --max-time 3 \
-        --output /dev/null "http://127.0.0.1:${OCTOGRAM_LISTEN##*:}/healthz" || exit 1
-ENTRYPOINT ["/usr/local/bin/octogram-entrypoint"]
+    CMD ["/usr/bin/octogram", "healthcheck"]
+ENTRYPOINT ["/usr/bin/octogram"]
 CMD ["serve"]

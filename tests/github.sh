@@ -13,12 +13,16 @@ grep -Fxq "  version: $VERSION" "$root/docs/openapi.yaml" || {
     exit 1
 }
 export VERSION GITHUB_SHA=0123456789abcdef0123456789abcdef01234567
-for ubuntu in 24.04 26.04; do
-    stem="octogram_${VERSION}_ubuntu${ubuntu}_amd64"
-    printf '%s' "$ubuntu" >"files/$stem.deb"
-    printf '%s' "$ubuntu" >"files/$stem.tar.gz"
-    (cd files && sha256sum "$stem.deb" "$stem.tar.gz" >"SHA256SUMS-ubuntu$ubuntu")
+for suite in ubuntu24.04 ubuntu26.04 debian13; do
+    stem="octogram_${VERSION}_${suite}_amd64"
+    printf '%s' "$suite" >"files/$stem.deb"
+    printf '%s' "$suite" >"files/$stem.tar.gz"
+    (cd files && sha256sum "$stem.deb" "$stem.tar.gz" >"SHA256SUMS-$suite")
 done
+echo arch >"files/octogram-$VERSION-1-x86_64.pkg.tar.zst"
+echo recipe >files/PKGBUILD
+echo portable >"files/OctoGram-$VERSION-x86_64.AppImage"
+(cd files && sha256sum -- *.pkg.tar.zst PKGBUILD >SHA256SUMS-arch && sha256sum -- *.AppImage >SHA256SUMS-appimage)
 echo image >"files/octogram_${VERSION}_linux_amd64.docker.tar.gz"
 (cd files && sha256sum -- *.docker.tar.gz >SHA256SUMS-docker)
 EXPECTED=$(cd files && sha256sum -- * | sha256sum | cut -d' ' -f1)

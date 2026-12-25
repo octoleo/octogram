@@ -4,8 +4,6 @@ Give a PHP script or JavaScript service read-only access to one Telegram feed, o
 
 [Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [Webhooks](docs/webhooks.md) · [Publishing](docs/publishing.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
 
-**Upgrading from 0.2.x?** Run `octogram token list` with the old binary first. Version 0.3.0 disables grants that lack a verified Telegram owner. [Review the changes and reissue your local and OIDC grants](docs/changelog.md#upgrading-from-02x) before switching consumers over.
-
 ## 1. Install
 
 **Ubuntu 24.04 or 26.04, amd64.** Use the OctoLeo VDM feed. If you already receive OctoVault or JoomChecker from this feed, run the following commands. Otherwise [add the signing key and repository once](docs/apt.md#add-the-repository-once).
@@ -16,28 +14,28 @@ sudo apt install octogram
 octogram doctor
 ```
 
-**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its `SHA256SUMS-ubuntu…` manifest from [v0.3.0](https://github.com/octoleo/octogram/releases/tag/v0.3.0). Both formats include TDLib. To install the Debian package on Noble or Resolute, run the following from the directory containing your two downloads.
+**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its `SHA256SUMS-ubuntu…` manifest from [v0.3.1](https://github.com/octoleo/octogram/releases/tag/v0.3.1). Both formats include TDLib. To install the Debian package on Noble or Resolute, run the following from the directory containing your two downloads.
 
 ```bash
 suite="ubuntu$(. /etc/os-release && echo "$VERSION_ID")"
 sha256sum --check --ignore-missing "SHA256SUMS-$suite" &&
-sudo apt install "./octogram_0.3.0_${suite}_amd64.deb"
+sudo apt install "./octogram_0.3.1_${suite}_amd64.deb"
 ```
 
 For the archive, verify the matching manifest, extract into its own directory, and run `./octogram doctor` there. Keep the adjacent `lib/` folder. The systemd user unit is included in the Debian package.
 
-**Docker and Compose, Linux amd64.** The [Docker guide](docs/docker.md) covers sign-in, configuration, persistent storage and upgrades. The [Compose file](https://github.com/octoleo/octogram/blob/v0.3.0/compose.yaml) pins `ghcr.io/octoleo/octogram:0.3.0`. Use `:latest` to follow stable releases. The image includes TDLib. You can also [load it from GitHub Releases](docs/docker.md#load-the-github-release-archive).
+**Docker and Compose, Linux amd64.** The [Docker guide](docs/docker.md) covers sign-in, configuration, persistent storage and upgrades. The [Compose file](https://github.com/octoleo/octogram/blob/v0.3.1/compose.yaml) pins `ghcr.io/octoleo/octogram:0.3.1`. Use `:latest` to follow stable releases. The image includes TDLib. You can also [load it from GitHub Releases](docs/docker.md#load-the-github-release-archive).
 
 ```bash
-docker pull ghcr.io/octoleo/octogram:0.3.0
-docker run --rm ghcr.io/octoleo/octogram:0.3.0 doctor
+docker pull ghcr.io/octoleo/octogram:0.3.1
+docker run --rm ghcr.io/octoleo/octogram:0.3.1 doctor
 ```
 
-**Cargo or a checkout.** Install [TDLib](docs/tdlib.md) separately, then run `cargo install octogram --version 0.3.0 --locked` from [crates.io](https://crates.io/crates/octogram/0.3.0) or `cargo install --git https://github.com/octoleo/octogram --tag v0.3.0 --locked` from this GitHub release. For an existing checkout use `cargo install --path . --locked`.
+**Cargo or a checkout.** Install [TDLib](docs/tdlib.md) separately, then run `cargo install octogram --version 0.3.1 --locked` from [crates.io](https://crates.io/crates/octogram/0.3.1) or `cargo install --git https://github.com/octoleo/octogram --tag v0.3.1 --locked` from this GitHub release. For an existing checkout use `cargo install --path . --locked`.
 
 ## 2. Connect Telegram
 
-For encrypted profiles, follow [named account setup](docs/operations.md#named-encrypted-accounts) and use the same `--account` on every command. The original unnamed setup below requires a protected volume. [Existing grants without an account ID need to be reissued](docs/permissions.md#choose-the-account-before-issuing-a-grant).
+For encrypted profiles, follow [named account setup](docs/operations.md#named-encrypted-accounts) and use the same `--account` on every command. The original unnamed setup below requires a protected volume.
 
 Run all OctoGram commands as the **same ordinary Linux user**. Obtain your own API ID and hash under [Telegram API development tools](https://my.telegram.org/apps). You need an existing Telegram account.
 
