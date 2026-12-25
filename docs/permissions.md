@@ -144,7 +144,7 @@ already accepted by Telegram cannot be recalled by revoking a grant.
 
 ## Allow a backend to issue browser links
 
-Add `media:sign` only for a backend that needs to [issue signed media URLs](media.md). Existing read-only grants can continue to download, play and preview files with an Authorization header. Anyone with a signed link can read that version of the file until the link expires or access is withdrawn. Check the viewer's permissions before issuing or renewing a link.
+Add `media:sign` only for a backend that needs to [issue signed media URLs](media.md). An active grant with `media:read` can download, play and preview files with an Authorization header. Anyone with a signed link can read that version of the file until the link expires or access is withdrawn. Check the viewer's permissions before issuing or renewing a link.
 
 ## OIDC identities
 

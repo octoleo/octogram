@@ -7,7 +7,12 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 mkdir bin files
 export PATH="$work/bin:$PATH" GH_TOKEN=offline GH_REPO=octoleo/octogram LC_ALL=C
-export VERSION=0.2.1 GITHUB_SHA=0123456789abcdef0123456789abcdef01234567
+VERSION=$(awk -F '"' '/^version = "/ { print $2; exit }' "$root/Cargo.toml")
+grep -Fxq "  version: $VERSION" "$root/docs/openapi.yaml" || {
+    echo "OpenAPI version must match Cargo.toml ($VERSION)" >&2
+    exit 1
+}
+export VERSION GITHUB_SHA=0123456789abcdef0123456789abcdef01234567
 for ubuntu in 24.04 26.04; do
     stem="octogram_${VERSION}_ubuntu${ubuntu}_amd64"
     printf '%s' "$ubuntu" >"files/$stem.deb"

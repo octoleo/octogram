@@ -4,6 +4,8 @@ Give a PHP script or JavaScript service read-only access to one Telegram feed, o
 
 [Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [Webhooks](docs/webhooks.md) · [Publishing](docs/publishing.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
 
+**Upgrading from 0.2.x?** Run `octogram token list` with the old binary first. Version 0.3.0 disables grants that lack a verified Telegram owner. [Review the changes and reissue your local and OIDC grants](docs/changelog.md#upgrading-from-02x) before switching consumers over.
+
 ## 1. Install
 
 **Ubuntu 24.04 or 26.04, amd64.** Use the OctoLeo VDM feed. If you already receive OctoVault or JoomChecker from this feed, run the following commands. Otherwise [add the signing key and repository once](docs/apt.md#add-the-repository-once).
@@ -14,23 +16,24 @@ sudo apt install octogram
 octogram doctor
 ```
 
-**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its `SHA256SUMS-ubuntu…` manifest from [Releases](https://github.com/octoleo/octogram/releases). Both formats include TDLib. For example, to install the Noble package from the directory containing your two downloads, run the following.
+**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its `SHA256SUMS-ubuntu…` manifest from [v0.3.0](https://github.com/octoleo/octogram/releases/tag/v0.3.0). Both formats include TDLib. To install the Debian package on Noble or Resolute, run the following from the directory containing your two downloads.
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS-ubuntu24.04 &&
-sudo apt install ./octogram_0.2.1_ubuntu24.04_amd64.deb
+suite="ubuntu$(. /etc/os-release && echo "$VERSION_ID")"
+sha256sum --check --ignore-missing "SHA256SUMS-$suite" &&
+sudo apt install "./octogram_0.3.0_${suite}_amd64.deb"
 ```
 
 For the archive, verify the matching manifest, extract into its own directory, and run `./octogram doctor` there. Keep the adjacent `lib/` folder. The systemd user unit is included in the Debian package.
 
-**Docker and Compose, Linux amd64.** The [Docker guide](docs/docker.md) covers sign-in, configuration, persistent storage and upgrades. The [Compose file](https://github.com/octoleo/octogram/blob/v0.2.1/compose.yaml) pins `ghcr.io/octoleo/octogram:0.2.1`. Use `:latest` to follow stable releases. The image includes TDLib. You can also [load it from GitHub Releases](docs/docker.md#load-the-github-release-archive).
+**Docker and Compose, Linux amd64.** The [Docker guide](docs/docker.md) covers sign-in, configuration, persistent storage and upgrades. The [Compose file](https://github.com/octoleo/octogram/blob/v0.3.0/compose.yaml) pins `ghcr.io/octoleo/octogram:0.3.0`. Use `:latest` to follow stable releases. The image includes TDLib. You can also [load it from GitHub Releases](docs/docker.md#load-the-github-release-archive).
 
 ```bash
-docker pull ghcr.io/octoleo/octogram:0.2.1
-docker run --rm ghcr.io/octoleo/octogram:0.2.1 doctor
+docker pull ghcr.io/octoleo/octogram:0.3.0
+docker run --rm ghcr.io/octoleo/octogram:0.3.0 doctor
 ```
 
-**Cargo or a checkout.** Install [TDLib](docs/tdlib.md) separately, then run `cargo install octogram --locked` from [crates.io](https://crates.io/crates/octogram) or `cargo install --git https://github.com/octoleo/octogram --tag v0.2.1 --locked` from this GitHub release. For an existing checkout use `cargo install --path . --locked`.
+**Cargo or a checkout.** Install [TDLib](docs/tdlib.md) separately, then run `cargo install octogram --version 0.3.0 --locked` from [crates.io](https://crates.io/crates/octogram/0.3.0) or `cargo install --git https://github.com/octoleo/octogram --tag v0.3.0 --locked` from this GitHub release. For an existing checkout use `cargo install --path . --locked`.
 
 ## 2. Connect Telegram
 
@@ -81,13 +84,12 @@ Run `octogram token list` to see grant IDs and `octogram token revoke 1` to revo
 
 ## Choose the integration
 
+- **Run multiple accounts.** Give each [named profile](docs/operations.md#named-encrypted-accounts) its own encrypted storage, process and listening port. Each API grant belongs to one verified Telegram user.
 - **Read only.** Use `--chat` once or repeat it. Grant `messages:read` for history and individual posts. Add `media:read` only when the consumer needs the files.
 - **Account-wide access.** Explicit `--all-chats` includes future cloud chats. Permissions still apply independently. `--all-scopes` includes destructive REST operations. The TDLib bridge requires a separate explicit grant. See the [grant examples and limits](docs/permissions.md).
 - **Build a client.** Discover available TDLib methods with `octogram capabilities`, then use the [account-wide bridge](docs/bridge.md) and [account update subscriptions](docs/webhooks.md#account-wide-subscriptions).
-- **Avoid polling.** Use the existing SSE stream or [configure one or more HTTPS receivers per chat](docs/webhooks.md). Each receiver can get just event IDs or a normalized message, with its own bearer credential or signature.
+- **Receive changes.** Use a live SSE stream or [configure webhook receivers](docs/webhooks.md) for signed delivery with persistent retries. Receivers can get message IDs, normalized messages or filtered account updates.
 - **Publish.** Use [typed messages, buttons, file uploads and albums](docs/publishing.md) or grant separate bot access for callback actions.
-
-These features describe the code in this checkout. The versioned 0.2.1 downloads above predate the new options. Use `cargo install --path . --locked` with the [pinned TDLib](docs/tdlib.md) to run this checkout.
 
 ## What the API covers
 
@@ -101,7 +103,7 @@ OctoGram deliberately exposes a defined set of operations. Existing device-only 
 
 ## Development
 
-The local integration tests use a C compiler, Bash, jq, curl, Debian packaging tools, PHP 8.1+ with cURL and Node.js 20+. They run without Telegram or identity-provider credentials.
+The local integration tests use a C compiler, Bash, jq, curl, Debian packaging tools, PHP 8.1+ with cURL, Node.js 20.11+, util-linux, OpenSSL and GnuPG. They run without Telegram or identity-provider credentials.
 
 ```bash
 cargo fmt --all --check
@@ -109,6 +111,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 bash tests/cli.sh
+bash tests/live-workspace.sh
+bash tests/storage.sh
 bash tests/apt.sh
 bash tests/github.sh
 ```

@@ -1,6 +1,6 @@
 services:
   octogram:
-    image: ${OCTOGRAM_IMAGE:-ghcr.io/octoleo/octogram:0.2.1}
+    image: ${OCTOGRAM_IMAGE:-ghcr.io/octoleo/octogram:0.3.0}
     platform: linux/amd64
     restart: unless-stopped
     stop_grace_period: 50s

@@ -108,6 +108,8 @@ Shell commands need the same variables exported separately. Do not add
 | Name | Meaning |
 | --- | --- |
 | `OCTOGRAM_STATE_DIR` or `--state-dir` | Defaults to `$XDG_STATE_HOME/octogram` or `~/.local/state/octogram`. Must be private and owned by the service user. |
+| `OCTOGRAM_ACCOUNT` or `--account` | Select a named encrypted profile. Omit for the original single-account directory. |
+| `OCTOGRAM_KEY_DIR` | Directory for named profile keys. Defaults to `~/.config/octogram/keys`. Keep it outside the state tree. |
 | `OCTOGRAM_LISTEN` or `serve --listen` | Socket address. Defaults to `127.0.0.1:8787`. |
 | `OCTOGRAM_TDLIB` | Optional absolute path to a trusted `libtdjson.so`. Otherwise OctoGram checks its packaged location, adjacent archive library and system loader. |
 | `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | Telegram application credentials from [my.telegram.org](https://my.telegram.org/apps). |

@@ -9,21 +9,22 @@ or CI-specific login is needed.
 
 ## Run the CLI and HTTP tests without Telegram
 
-From the repository root, point the suite at an extracted package or an
-installed executable. The examples use the Noble package in `dist/app`.
-To obtain it, download the `octogram-ubuntu24.04-amd64` artifact from a
-successful CI run on the reviewed commit. Unzip it into `dist`, then run
+Run the scripts from a checkout of the same commit as the binary. On
+Ubuntu 24.04 or 26.04 amd64, download the matching `octogram-ubuntu24.04-amd64`
+or `octogram-ubuntu26.04-amd64` artifact from a successful CI run. Unzip it
+into an empty `dist` directory. Keep the bundled `lib/` beside the binary.
 
 ```bash
+suite="ubuntu$(. /etc/os-release && echo "$VERSION_ID")"
 mkdir -p dist/app
-(cd dist && sha256sum -c SHA256SUMS-ubuntu24.04 &&
-    tar -xzf octogram_*_ubuntu24.04_amd64.tar.gz -C app)
+(cd dist && sha256sum -c "SHA256SUMS-$suite" &&
+    tar -xzf octogram_*_"${suite}"_amd64.tar.gz -C app)
 dist/app/octogram doctor
 bash tests/cli.sh dist/app/octogram
 bash tests/live-workspace.sh dist/app/octogram
 ```
 
-The first command checks the bundled TDLib. The two scripts use the real
+`doctor` checks the bundled TDLib. The two scripts use the real
 binary, CLI, storage and HTTP listeners with a synthetic TDLib. The second
 script checks both accounts, rejects invalid targets before writing, and
 checks that a missing or wrong key cannot start a live run. CI runs these
@@ -39,24 +40,36 @@ compiler, jq, curl, PHP with cURL, Node.js 20.11+, util-linux, OpenSSL and GnuPG
    members to post messages and polls. Disable content protection, automatic
    deletion and slow mode. Leave the username, location and linked discussion
    group unset.
-3. After B joins, post a permanent message to each chat. Verify B can read
-   both. The test determines the direct chat from the two Telegram user IDs.
+3. If the group is a basic group, A can upgrade it in Telegram Desktop
+   under **Manage group → Chat history for new members → Visible**. Save
+   the change and keep the group private. The upgrade changes its ID.
+4. Once B has joined and the supergroup is ready, post a permanent message
+   to each chat. Verify B can read both. The test determines the direct chat
+   from the two Telegram user IDs.
 
 ## One-time setup
 
 Use a trusted terminal with the binary, bundled TDLib, Bash, jq, OpenSSL
-and GnuPG. Start from the repository root. Use a new output directory
-outside the checkout on private storage.
+and GnuPG. Prepare both chats before starting. Choose a private path
+outside the checkout. The script creates the directory itself.
 
 ```bash
 bash scripts/live-setup.sh dist/app/octogram "$HOME/octogram-live"
 ```
 
-The command starts two fresh OctoGram installations. Enter the application
-ID and hash from [Telegram](https://my.telegram.org/apps) and finish both
-ordinary TDLib sign-ins. Select the signed numeric channel and supergroup
-IDs shown by the CLI. The setup encrypts the dedicated test installation
-and target selection with GnuPG and removes its temporary directory.
+Sign in as A, then B. For each fresh installation, enter the application
+ID and hash from [Telegram](https://my.telegram.org/apps), phone number,
+current login code and any required second factor. Stay in the same
+terminal. The script runs `chats` after each sign-in. Ignore the CLI
+suggestion to start `serve`.
+
+Enter the two negative IDs from the listings, including the minus signs.
+Choose the row marked `channel` first and `supergroup` second. A row marked
+`group` is a basic group. Setup encrypts both installations and the target
+selection with GnuPG and removes the temporary directory on exit.
+
+If setup fails, retry with a new directory or use `rmdir "$HOME/octogram-live"`
+to remove an empty one. Preserve any existing package and key.
 
 - `live-test.tar.gpg` is the encrypted test data file. Supply it as a file
   in the workspace.
@@ -69,13 +82,14 @@ encrypted file. Never upload decrypted files, logs or keys as artifacts.
 Only run reviewed code with the secret. Do not run two jobs against the
 same accounts simultaneously.
 
-## Run in any Linux workspace
+## Run locally before enabling CI
 
 Install Node.js 20.11+ (22 or later recommended), Bash, GnuPG, GNU tar
-and coreutils. Pass the binary and encrypted file as arguments. For a
-local run, read the key from the private output directory.
+and coreutils. Check that `timeout` can launch `node` from the runner's
+PATH, then run the suite. Wait for `LiveTest passed` before configuring CI.
 
 ```bash
+env -i PATH="$PATH" timeout --kill-after=60s 15m node --version &&
 OCTOGRAM_LIVE_KEY=$(<"$HOME/octogram-live/live-test.key") \
     bash scripts/live-test.sh dist/app/octogram "$HOME/octogram-live/live-test.tar.gpg"
 ```
@@ -95,7 +109,10 @@ The encrypted data file can exceed the size of one repository secret.
 
 1. Prefer a private, direct HTTPS download of `live-test.tar.gpg`. Set its
    read-only URL as repository secret `OCTOGRAM_LIVE_FILE_URL`. The URL
-   must return the file without redirects. If you already supply a file
+   must return the encrypted bytes within 60 seconds in a single GET,
+   without a redirect, a sign-in page or a browser session. Check that
+   the download matches the local file with `cmp`. Renew expiring URLs
+   before a release. If you already supply a file
    in the checkout using GitHub's [large secret pattern](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#storing-large-secrets),
    omit the URL and place **only ciphertext** at `.github/live-test.tar.gpg`.
    Public Git history is permanent. Never commit the key.
@@ -106,13 +123,17 @@ The encrypted data file can exceed the size of one repository secret.
    gh secret set OCTOGRAM_LIVE_KEY -R octoleo/octogram < "$HOME/octogram-live/live-test.key"
    ```
 
-3. Choose **Actions → CI → Run workflow**, select the reviewed branch,
-   enable **Run LiveTest** and leave publication disabled. For PR #4 use
+3. Choose **Actions → CI → Run workflow** on the reviewed `main` branch
+   and enable only **Run LiveTest**. With the GitHub CLI, run
 
    ```bash
    gh workflow run ci.yml -R octoleo/octogram \
-       --ref feature/chat-webhooks-and-publishing -f live_test=true
+       --ref main -f live_test=true -f publish=false -f crates_io=false
    ```
+
+4. Open **Packaged CLI and API → LiveTest with real Telegram users and
+   signed webhooks** and confirm `LiveTest passed`. Routine CI can pass
+   with the live step skipped.
 
 The live step runs only on explicit dispatch or a planned release.
 A release requires a successful live step before staging. A routine PR

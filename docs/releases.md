@@ -3,8 +3,10 @@
 The [CI workflow](../.github/workflows/ci.yml) runs on pull requests and
 pushes to `main`. To publish, merge a new stable `X.Y.Z` in `Cargo.toml`
 with its updated `Cargo.lock`. Update the OpenAPI version, Compose image,
-`.env.example` and examples together. CI derives the image tags and package
-names from Cargo and checks both Compose defaults against that version.
+`.env.example`, README and Docker examples together. Add the user-facing
+changes and upgrade steps to the [release notes](changelog.md).
+CI checks the OpenAPI version and both Compose defaults against Cargo.
+It derives the image tags and package names from the same version.
 
 Pull requests build and test without publishing. On `main`, an unchanged
 version or existing tag produces a notice in the run summary. Do not create
@@ -12,8 +14,10 @@ the tag in advance. GitHub creates it when CI publishes the release.
 
 ## One-time configuration
 
-- Set up [two dedicated Telegram accounts for LiveTest](live-test.md) and configure the encrypted test file and repository secret `OCTOGRAM_LIVE_KEY` before publishing.
-
+- Set up [two dedicated Telegram accounts for LiveTest](live-test.md). For a
+  private HTTPS download, set both `OCTOGRAM_LIVE_FILE_URL` and
+  `OCTOGRAM_LIVE_KEY` as repository secrets. Run the test on `main` with only
+  `live_test` selected to check the configuration without publishing.
 - In the `vdm-packages` environment, set the variable `VDM_PACKAGES_USER`
   and secret `VDM_PACKAGES_TOKEN` for a Gitea user with package write access.
   The repository variable `VDM_PACKAGES_URL` defaults to
@@ -40,7 +44,8 @@ the tag in advance. GitHub creates it when CI publishes the release.
 2. Build a non-root Linux amd64 image from the tested Noble package. Run
    `doctor` with the real TDLib, then use a local Telegram fixture to test
    Compose setup, volume persistence, health, authorized reads and revocation.
-   These packaging checks use fixtures. Before staging, LiveTest exercises the Noble archive against two real users.
+   In **Packaged CLI and API**, LiveTest then runs the extracted Noble archive
+   with two real Telegram accounts. This step must succeed before staging.
 3. Stage eight files in a GitHub draft at the tested commit. Each Ubuntu suite
    has a Debian package, standalone archive and SHA-256 manifest. Docker has
    a compressed image archive and its own manifest.
