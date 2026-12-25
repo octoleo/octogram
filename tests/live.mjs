@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
+import { deviceKey, proof, publicOrigin, thumbprint } from './dpop.mjs';
 
 process.umask(0o077);
 const exe = resolve(process.argv[2] || './octogram');
@@ -83,7 +84,7 @@ function control(...args) {
 
 async function launchManager() {
   manager = spawn(exe,['--state-dir',root,'serve','--managed','--listen','127.0.0.1:0'],
-    {stdio:['ignore','ignore','pipe']});
+    {env:{...process.env,OCTOGRAM_APPLICATIONS_ORIGIN:publicOrigin},stdio:['ignore','ignore','pipe']});
   closed = once(manager,'close');
   let log = '';
   manager.stderr.on('data', buf => {
@@ -92,6 +93,65 @@ async function launchManager() {
     if (addr) origin = 'http://' + addr[1];
   });
   await eventually(()=>{assert(manager.exitCode===null); return !!origin;});
+}
+
+// Use the existing test application's ID and hash only in this disposable
+// workspace. The device never gets either credential or the user's DB key.
+async function applicationTest(a, group) {
+  const key = deviceKey();
+  const app = '/v1/applications/'+run;
+  const cli = (args, env = process.env) => JSON.parse(execFileSync(exe,
+    ['--state-dir',root,'application',...args],{env,encoding:'utf8',timeout:15000,stdio:['ignore','pipe','pipe']}));
+  const path = a.dir+'/credentials.json';
+  const meta = lstatSync(path);
+  assert(meta.isFile() && (meta.mode & 0o077)===0);
+  const {TELEGRAM_API_ID,TELEGRAM_API_HASH} = JSON.parse(readFileSync(path,'utf8'));
+  cli(['credentials','--profile',run],{PATH:process.env.PATH,HOME:process.env.HOME,TELEGRAM_API_ID,TELEGRAM_API_HASH});
+  cli(['create',run,'--profile',run,'--name','LiveTest','--key-thumbprint',thumbprint(key),
+    '--chat',group,'--scope','messages:read,messages:view']);
+
+  async function request(route, body, {token,bearer,expected=200}={}) {
+    const path = app+route;
+    const method = body ? 'POST' : 'GET';
+    const headers = body ? {'content-type':'application/json',DPoP:proof(key,method,path,token)} : {};
+    if (bearer) headers.authorization='Bearer '+bearer;
+    if (token) headers.authorization='DPoP '+token;
+    const response = await fetch(origin+path,{method,headers,body:JSON.stringify(body),redirect:'error',
+      signal:route==='/cancel' ? AbortSignal.timeout(45000) : AbortSignal.any([abort.signal,AbortSignal.timeout(15000)])});
+    assert(response.status===expected && response.headers.get('cache-control')?.includes('no-store'));
+    if (expected===200) return response.json();
+    await response.body?.cancel();
+  }
+
+  try {
+    const info = await request('');
+    assert(info.registration_open && info.enrollment==='registered_keys' && !info.chat_ids && !info.profile);
+    const revision = info.revision;
+    await request('/pair',{method:'phone',revision},{bearer:a.token,expected:401});
+    for (const method of ['phone','qr']) {
+      const start = await request('/pair',{method,revision});
+      const token = start.pairing_token;
+      assert(start.state==='starting' && token && !start.access_token && !start.refresh_token);
+      try {
+        // Poll only. Never submit a number, request a code, display a QR
+        // link or authorize a new Telegram session.
+        await eventually(async()=>{
+          const challenge = await request('/next',{},{token});
+          assert(!challenge.access_token && !challenge.refresh_token);
+          if (challenge.state==='starting' || challenge.state==='pending') return false;
+          assert(challenge.state===method);
+          if (method==='qr') assert(/^tg:\/\/login\?token=[\w-]+=*$/.test(challenge.qr_url));
+          return true;
+        },120);
+      } finally {
+        await request('/cancel',{},{token,expected:204});
+      }
+      await request('/next',{},{token,expected:401});
+    }
+    await eventually(()=>cli(['devices',run]).length===0);
+  } finally {
+    cli(['disable',run]);
+  }
 }
 
 async function stopManager() {
@@ -213,6 +273,12 @@ async function lifecycle(a,b,chat,peer,text,webhooks) {
     const ids = new Set(events.filter(e=>matching(e,'new') && e.message?.text===run).map(e=>e.event_id));
     assert(ids.size===1);
     assert(events.some(e=>e.path==='/notice' && ids.has(e.event_id)));
+    // Report only the channel message created and observed in this run.
+    const viewed = '/chats/'+peer+'/viewed';
+    const visible = {message_ids:[msg.id]};
+    await b.request(viewed,'POST',visible,b.token,[403]);
+    const viewer = b.grant('viewer',['--chat',peer,'--scope','messages:read,messages:view']);
+    await b.request(viewed,'POST',visible,viewer,[204]);
     const forwarded = await a.request('/chats/'+b.id+'/forwards','POST',{
       from_chat_id:chat,message_id:receipt.id,silent:true
     });
@@ -361,6 +427,8 @@ async function main() {
       assert(String(dm.id)===to.id);
     }
     await a.request('/chats/'+channel+'/messages?limit=1','GET',undefined,feed);
+    step('restricted application, bearer denial and cancelled phone and QR challenges');
+    await applicationTest(a,group);
     step('signed webhook receiver');
     await b.stop();
     server.listen(socket);
@@ -369,7 +437,7 @@ async function main() {
       hook('notice',common),hook('group',{chat:Number(group),events:common.events}),
       hook('account',{account_updates:true,payload:'update'})]));
     await b.launch();
-    step('channel create, read, edit, delete and signed webhook retry');
+    step('channel create, read, scoped view, edit, delete and signed webhook retry');
     await lifecycle(a,b,channel,channel,run,true);
     step('group and two-way direct messages');
     await lifecycle(a,b,group,group,run+' group',false);

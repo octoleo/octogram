@@ -1,7 +1,7 @@
 // End-to-end pairing with a local TDLib fixture. No Telegram or identity provider required.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { deviceKey, proof, publicOrigin, thumbprint } from './dpop.mjs';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,7 +14,6 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const exe = resolve(process.argv[2] || join(process.env.CARGO_TARGET_DIR || join(root, 'target'), 'debug/octogram'));
 const home = mkdtempSync(join(tmpdir(), 'octogram-applications-'));
 const stateDir = join(home, 'state');
-const publicOrigin = 'https://example.org';
 const fixture = join(home, 'tdjson.so');
 const env = { PATH: process.env.PATH, HOME: home, OCTOGRAM_TDLIB: fixture };
 const credentials = { TELEGRAM_API_ID: '12345', TELEGRAM_API_HASH: '0123456789abcdef0123456789abcdef' };
@@ -70,27 +69,6 @@ async function stop() {
     clearTimeout(kill);
     manager = undefined;
   }
-}
-
-const deviceKey = () => generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
-
-function thumbprint(key) {
-  const { crv, kty, x, y } = key.publicKey.export({ format: 'jwk' });
-  return createHash('sha256').update(JSON.stringify({ crv, kty, x, y })).digest('base64url');
-}
-
-function proof(key, method, path, token) {
-  const jwk = key.publicKey.export({ format: 'jwk' });
-  const header = { typ: 'dpop+jwt', alg: 'ES256', jwk };
-  const claims = {
-    htu: publicOrigin + path.split('?')[0], htm: method,
-    jti: randomUUID(), iat: Math.floor(Date.now() / 1000)
-  };
-  if (token) claims.ath = createHash('sha256').update(token).digest('base64url');
-  const message = encode(header) + '.' + encode(claims);
-  const signature = sign('sha256', Buffer.from(message), { key: key.privateKey, dsaEncoding: 'ieee-p1363' });
-  return message + '.' + signature.toString('base64url');
 }
 
 async function request(path, {
@@ -184,6 +162,7 @@ async function cancelPairing(info) {
   const key = deviceKey();
   const body = { method: 'phone', revision: info.revision };
   await request(reader + '/pair', { body, expected: 401 });
+  await request(reader + '/pair', { key, body, headers: { Authorization: 'Bearer og_test' }, expected: 401 });
   await request(reader + '/pair', { key, body: { ...body, revision: 'superseded' }, expected: 403 });
   const token = await begin(reader, 'phone', key);
   await request(reader + '/next', { key: deviceKey(), token, body: {}, expected: 401 });
@@ -248,6 +227,13 @@ async function verify() {
   assert.equal(info.name, 'Reader');
   assert(info.allowed.includes('messages:read') && info.denied.includes('messages:send'));
   assert(!info.chat_ids && !info.profile && !info.keys && !info.api_id);
+  cli(['application', 'create', 'gated', '--name', 'Gated', '--oauth-client-id', 'trusted',
+    '--chat', '-42', '--scope', 'messages:read']);
+  await request('/v1/applications/gated', { expected: 503 });
+  const gated = JSON.parse(cli(['application', 'list'])).find(p => p.client_id === 'gated');
+  await request('/v1/applications/gated/pair', {
+    key: deviceKey(), body: { method: 'qr', revision: gated.revision }, expected: 401
+  });
   await cancelPairing(info);
   console.log('Applications - opt-in, metadata and cancellation verified');
 
