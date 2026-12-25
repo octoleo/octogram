@@ -1,5 +1,15 @@
 # OctoGram release notes
 
+## 0.5.0
+
+- Register [Applications](applications.md) locally and choose the actions
+  and chats each one can access. Pairing is optional and requires managed mode.
+- Let people sign in to existing Telegram accounts by QR code or phone.
+  Clients present the prompts and collect consent. OctoGram keeps the Telegram
+  credentials and session on the server.
+- Use the existing REST routes with per-device proof of key possession and
+  rotating credentials. Revoke one device without signing out the other devices.
+
 ## 0.4.0
 
 - Run [multiple accounts](managed.md) on one port in a single container or

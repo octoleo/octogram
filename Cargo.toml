@@ -1,6 +1,6 @@
 [package]
 name = "octogram"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Scoped REST access to Telegram user accounts via TDLib"
 license = "Apache-2.0"
@@ -34,6 +34,7 @@ tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower = { version = "0.5", features = ["util", "limit"] }
 
 [dev-dependencies]
+p256 = { version = "0.13", features = ["ecdsa"] }
 rsa = "0.9"
 
 [profile.release]

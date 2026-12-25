@@ -2,8 +2,11 @@
 
 One OctoGram service listens on one port. Each registered name runs a separate
 TDLib process with its own Telegram identity, grants, media, event streams,
-webhooks and retry queue. Workers have no listening ports. Only the local CLI
-can register, restart or remove accounts.
+webhooks and retry queue. Workers have no listening ports. By default only
+the local CLI can register accounts. To let users pair a device by QR code
+or phone, register an [application](applications.md) locally and set
+`OCTOGRAM_APPLICATIONS_ORIGIN` to the public HTTPS origin of the API.
+Ordinary API tokens cannot register, restart or remove accounts.
 
 ## Start on Linux
 
@@ -53,7 +56,7 @@ state. The separate two-account [LiveTest](live-test.md) fixture also supports
 Use the [release Compose files and storage settings](docker.md#install-and-sign-in).
 Save `OCTOGRAM_MANAGED=true` in the project's private `.env` for subsequent
 container replacements. To use [Docker Hub](https://hub.docker.com/r/octoleo/octogram),
-also set `OCTOGRAM_IMAGE=octoleo/octogram:0.4.0`. Compose defaults to GHCR.
+also set `OCTOGRAM_IMAGE=octoleo/octogram:0.5.0`. Compose defaults to GHCR.
 
 ```bash
 export OCTOGRAM_MANAGED=true

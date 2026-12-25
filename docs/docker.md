@@ -4,17 +4,17 @@ The Linux amd64 image contains OctoGram, TDLib, GnuPG, GNU tar and their runtime
 
 ## Install and sign in
 
-Use the [Compose file](https://github.com/octoleo/octogram/blob/v0.4.0/compose.yaml) from this release. If you already have a checkout, run the commands from its root and skip the first block. Otherwise, start in a new directory.
+Use the [Compose file](https://github.com/octoleo/octogram/blob/v0.5.0/compose.yaml) from this release. If you already have a checkout, run the commands from its root and skip the first block. Otherwise, start in a new directory.
 
 ```bash
 mkdir -m 700 octogram && cd octogram
-base=https://raw.githubusercontent.com/octoleo/octogram/v0.4.0
+base=https://raw.githubusercontent.com/octoleo/octogram/v0.5.0
 curl -fsSLO "$base/compose.yaml"
 curl -fsSLO "$base/compose.import.yaml"
 curl -fsSLO "$base/.env.example"
 ```
 
-Compose pins `ghcr.io/octoleo/octogram:0.4.0`. [Docker Hub](https://hub.docker.com/r/octoleo/octogram) publishes the same image. To select it, set `OCTOGRAM_IMAGE=octoleo/octogram:0.4.0` in your project's `.env`. Both registries publish `0.4.0`, `v0.4.0` and `latest`. You can also [load the GitHub release archive](#load-the-github-release-archive).
+Compose pins `ghcr.io/octoleo/octogram:0.5.0`. [Docker Hub](https://hub.docker.com/r/octoleo/octogram) publishes the same image. To select it, set `OCTOGRAM_IMAGE=octoleo/octogram:0.5.0` in your project's `.env`. Both registries publish `0.5.0`, `v0.5.0` and `latest`. You can also [load the GitHub release archive](#load-the-github-release-archive).
 
 ```bash
 docker compose pull
@@ -166,12 +166,13 @@ docker compose exec -T octogram octogram token revoke "$grant"
 
 ## Configuration and state
 
-The defaults need no `.env` file. For overrides, copy [.env.example](https://github.com/octoleo/octogram/blob/v0.4.0/.env.example) once with `install -m 600 .env.example .env`. Edit the copy and run `docker compose up -d --wait` to apply changes. Compose also reads exported shell variables. Clear settings from unrelated installations before starting.
+The defaults need no `.env` file. For overrides, copy [.env.example](https://github.com/octoleo/octogram/blob/v0.5.0/.env.example) once with `install -m 600 .env.example .env`. Edit the copy and run `docker compose up -d --wait` to apply changes. Compose also reads exported shell variables. Clear settings from unrelated installations before starting.
 
 | Setting | Purpose |
 | --- | --- |
 | `OCTOGRAM_IMAGE` | Complete image reference, including the tag or digest. |
 | `OCTOGRAM_MANAGED` | Set to `true` for one worker per registered account on the shared listener. |
+| `OCTOGRAM_APPLICATIONS_ORIGIN` | Optional public HTTPS origin of the API, such as `https://api.example.org`. Enables [Applications](applications.md) in managed mode. |
 | `OCTOGRAM_DEFAULT_ACCOUNT` | Optional managed name for unqualified `/v1/` requests. |
 | `OCTOGRAM_PORT` | Host loopback port, default 8787. Change this for a second project. |
 | `OCTOGRAM_DATA_DIR` | Optional absolute host path for the entire data mount. Defaults to a project-scoped named volume. |
@@ -248,13 +249,13 @@ Keep the selected project name and data path for future commands. After checking
 
 ## Load the GitHub release archive
 
-This path works without registry access. The [v0.4.0 release](https://github.com/octoleo/octogram/releases/tag/v0.4.0) includes the Docker image and its checksum manifest. The archive loads all three local tags, including `latest`.
+This path works without registry access. The [v0.5.0 release](https://github.com/octoleo/octogram/releases/tag/v0.5.0) includes the Docker image and its checksum manifest. The archive loads all three local tags, including `latest`.
 
 ```bash
 (
     set -eu
-    base=https://github.com/octoleo/octogram/releases/download/v0.4.0
-    archive=octogram_0.4.0_linux_amd64.docker.tar.gz
+    base=https://github.com/octoleo/octogram/releases/download/v0.5.0
+    archive=octogram_0.5.0_linux_amd64.docker.tar.gz
     mkdir -p dist
     cd dist
     curl -fsSLO "$base/$archive"
@@ -262,7 +263,7 @@ This path works without registry access. The [v0.4.0 release](https://github.com
     sha256sum --check SHA256SUMS-docker
     docker load --input "$archive"
 )
-docker run --rm --pull never ghcr.io/octoleo/octogram:0.4.0 --version
+docker run --rm --pull never ghcr.io/octoleo/octogram:0.5.0 --version
 ```
 
 Keep the default pinned tag. Skip `docker compose pull` and continue with `doctor` and `setup` above. You can also transfer the two verified files to another host before loading them. Telegram still requires network connectivity.
@@ -275,8 +276,8 @@ To check anonymous pull access without changing saved Docker credentials, run th
 (
     config=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$config"' EXIT
-    docker --config "$config" pull octoleo/octogram:0.4.0
-    docker --config "$config" pull ghcr.io/octoleo/octogram:0.4.0
+    docker --config "$config" pull octoleo/octogram:0.5.0
+    docker --config "$config" pull ghcr.io/octoleo/octogram:0.5.0
 )
 ```
 
@@ -284,18 +285,18 @@ Both images are public. If one registry is unavailable, change `OCTOGRAM_IMAGE` 
 
 ## Build locally from release files
 
-From a checkout of this release, use Docker BuildKit and the Debian 13 package. The [Dockerfile](https://github.com/octoleo/octogram/blob/v0.4.0/Dockerfile) checks the package checksum, name, architecture and version before installing it. Building requires access to the Debian image and package archives.
+From a checkout of this release, use Docker BuildKit and the Debian 13 package. The [Dockerfile](https://github.com/octoleo/octogram/blob/v0.5.0/Dockerfile) checks the package checksum, name, architecture and version before installing it. Building requires access to the Debian image and package archives.
 
 ```bash
 (
     set -eu
-    base=https://github.com/octoleo/octogram/releases/download/v0.4.0
+    base=https://github.com/octoleo/octogram/releases/download/v0.5.0
     mkdir -p dist
-    curl -fsSL "$base/octogram_0.4.0_debian13_amd64.deb" -o dist/octogram_0.4.0_debian13_amd64.deb
+    curl -fsSL "$base/octogram_0.5.0_debian13_amd64.deb" -o dist/octogram_0.5.0_debian13_amd64.deb
     curl -fsSL "$base/SHA256SUMS-debian13" -o dist/SHA256SUMS-debian13
-    docker build --platform linux/amd64 --build-arg VERSION=0.4.0 -t octogram:0.4.0 .
+    docker build --platform linux/amd64 --build-arg VERSION=0.5.0 -t octogram:0.5.0 .
 )
-export OCTOGRAM_IMAGE=octogram:0.4.0
+export OCTOGRAM_IMAGE=octogram:0.5.0
 docker compose run --rm --pull never octogram doctor
 ```
 

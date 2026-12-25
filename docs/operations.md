@@ -120,6 +120,7 @@ Shell commands need the same variables exported separately. Do not add
 | --- | --- |
 | `OCTOGRAM_STATE_DIR` or `--state-dir` | Defaults to `$XDG_STATE_HOME/octogram` or `~/.local/state/octogram`. Must be private and owned by the service user. |
 | `OCTOGRAM_MANAGED` or `serve --managed` | Start the [multi-account service](managed.md). |
+| `OCTOGRAM_APPLICATIONS_ORIGIN` | Enable [Applications](applications.md) in managed mode. Set this to the public HTTPS origin of the API, for example `https://api.example.org`. Leave it unset to keep pairing disabled. |
 | `OCTOGRAM_DEFAULT_ACCOUNT` or `serve --managed --default-account` | Route unqualified API calls to one registered account. Omit to require an account in each URL. |
 | `OCTOGRAM_ACCOUNT` or `--account` | Select a named encrypted profile. Omit for the default single-account directory. |
 | `OCTOGRAM_KEY_DIR` | Directory for named profile keys. Defaults to `~/.config/octogram/keys`. Keep it outside the state tree. |
@@ -167,11 +168,12 @@ operators should run the CLI under this user.
 ## HTTP boundary
 
 Keep the service on loopback. For remote consumers, terminate TLS at a
-trusted reverse proxy and restrict network access. Forward the Authorization
-header, turn off proxy caching and SSE buffering, limit client connection
+trusted reverse proxy and restrict network access. Forward `Authorization`
+and, for [Applications](applications.md), `DPoP`. Preserve the original
+request path. Turn off proxy caching and SSE buffering, limit client connection
 counts and upload sizes, and allow time for downloads. Native requests have
 a 60-second deadline, file downloads up to 300 seconds and pending sends up
-to another 120 seconds for acknowledgement. Never log bearer headers,
+to another 120 seconds for acknowledgement. Never log credentials, proofs,
 request bodies, sensitive search terms or media. Store consumer credentials
 on the server. Do not embed a long-lived token in public JavaScript.
 

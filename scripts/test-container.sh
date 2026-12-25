@@ -18,7 +18,7 @@ project=${project,,}
 export OCTOGRAM_IMAGE="$image" OCTOGRAM_PORT=0
 unset OCTOGRAM_OIDC_ISSUER OCTOGRAM_OIDC_AUDIENCE OCTOGRAM_OIDC_ONLY OCTOGRAM_OIDC_CLIENT_ID
 unset OCTOGRAM_ACCOUNT OCTOGRAM_STATE_DIR OCTOGRAM_LISTEN OCTOGRAM_DATA_DIR
-unset OCTOGRAM_MANAGED OCTOGRAM_DEFAULT_ACCOUNT
+unset OCTOGRAM_MANAGED OCTOGRAM_DEFAULT_ACCOUNT OCTOGRAM_APPLICATIONS_ORIGIN
 unset OCTOGRAM_TRUSTED_PROXY OCTOGRAM_BOT_TOKEN
 unset OCTOGRAM_SESSION_DIR OCTOGRAM_SESSION_KEY_FILE OCTOGRAM_SESSION_PROFILE
 unset OCTOGRAM_SESSION_FILE OCTOGRAM_SESSION_URL
@@ -61,15 +61,15 @@ fi
 # CI uses a disposable Docker daemon. Pin the public archive bytes to the
 # previous release and restore the candidate's latest tag before publishing.
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-    old=ghcr.io/octoleo/octogram:0.3.1
+    old=ghcr.io/octoleo/octogram:0.4.0
     curl --disable --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 \
-        https://github.com/octoleo/octogram/releases/download/v0.3.1/octogram_0.3.1_linux_amd64.docker.tar.gz \
+        https://github.com/octoleo/octogram/releases/download/v0.4.0/octogram_0.4.0_linux_amd64.docker.tar.gz \
         -o "$work/previous.tar.gz"
-    printf '1a9d3c2dbdf5bc502db2ef96dae862130ed61db9912f9462d4ecaac7205bf6ca  %s\n' \
+    printf '2d1ba37ebac15a5963396c4378bcd2613352e611f896bdd315cc336012dff937  %s\n' \
         "$work/previous.tar.gz" | sha256sum --check
     docker image load --input "$work/previous.tar.gz"
     docker image tag "$image" ghcr.io/octoleo/octogram:latest
-    [[ $("${run[@]}" "$old" --version) == "octogram 0.3.1" ]]
+    [[ $("${run[@]}" "$old" --version) == "octogram 0.4.0" ]]
     "${run[@]}" octogram:slim /usr/bin/octogram doctor
     size=$(docker image inspect --format '{{.Size}}' "$image")
     slim=$(docker image inspect --format '{{.Size}}' octogram:slim)
@@ -178,9 +178,10 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     sudo cmp "$work/db/record" "$OCTOGRAM_DATA_DIR/state/session/db/record"
     echo 'Verified private read-only session import, host data and recreation without import files.'
 
-    # Import the same 0.3.1 fixture into a fresh managed installation. Only
-    # the one-off account command receives the read-only session mount.
+    # Create a managed profile and its grant on the previous release, then
+    # upgrade it in place. Only registration gets the read-only session mount.
     "${compose[@]}" down
+    export OCTOGRAM_IMAGE="$old"
     export OCTOGRAM_DATA_DIR="$work/mounts/managed"
     sudo install -d -m 0700 -o 10001 -g 10001 "$OCTOGRAM_DATA_DIR"
     "${cli[@]}" -v "$work/mounts/disconnected:/run/octogram:ro" octogram account add alice \
@@ -191,10 +192,15 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     token=$("${service[@]}" --managed-account alice token create --name managed --chat -42 \
         --scope messages:read --expires 1h)
     [[ $(read_octogram_history /v1/accounts/alice) == 200 ]]
+    "${compose[@]}" stop octogram
+    export OCTOGRAM_IMAGE="$image"
+    start_service
+    [[ $("${service[@]}" --version) == "octogram $version" ]]
+    [[ $(read_octogram_history /v1/accounts/alice) == 200 ]]
     jq -e '.data[0].text == "hello"' "$work/body" >/dev/null
     [[ $(read_octogram_history) == 404 ]]
     export OCTOGRAM_DEFAULT_ACCOUNT=alice
     start_service
     [[ $(read_octogram_history) == 200 ]]
-    echo 'Verified managed startup, scoped reads and the explicit default after recreation.'
+    echo 'Verified managed upgrade, scoped reads and the explicit default after recreation.'
 fi

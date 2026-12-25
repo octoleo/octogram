@@ -14,28 +14,35 @@ sudo apt install octogram
 octogram doctor
 ```
 
-**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its distribution-specific SHA-256 manifest from [v0.4.0](https://github.com/octoleo/octogram/releases/tag/v0.4.0). Both formats include TDLib. To install the Debian package on Noble, Resolute or Trixie, run the following from the directory containing your two downloads.
+**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its distribution-specific SHA-256 manifest from [v0.5.0](https://github.com/octoleo/octogram/releases/tag/v0.5.0). Both formats include TDLib. To install the Debian package on Noble, Resolute or Trixie, run the following from the directory containing your two downloads.
 
 ```bash
 suite="$(. /etc/os-release && printf '%s%s' "$ID" "$VERSION_ID")"
 sha256sum --check --ignore-missing "SHA256SUMS-$suite" &&
-sudo apt install "./octogram_0.4.0_${suite}_amd64.deb"
+sudo apt install "./octogram_0.5.0_${suite}_amd64.deb"
 ```
 
 For the archive, verify the matching manifest, extract into its own directory, and run `./octogram doctor` there. Keep the adjacent `lib/` folder. The systemd user unit is included in the Debian package.
 
 **Arch Linux and AppImage, x86_64.** The [Linux download guide](docs/linux.md) includes the native `pacman` package, rebuildable `PKGBUILD` and portable command-line AppImage. All include TDLib.
 
-**Docker and Compose, Linux amd64.** The [Docker guide](docs/docker.md) covers sign-in, configuration, persistent storage and upgrades. The [Compose file](https://github.com/octoleo/octogram/blob/v0.4.0/compose.yaml) pins `ghcr.io/octoleo/octogram:0.4.0`. Use the same image on [Docker Hub](https://hub.docker.com/r/octoleo/octogram) as `octoleo/octogram:0.4.0`. Both registries also publish `:v0.4.0` and `:latest`. The image includes TDLib. You can also [load it from GitHub Releases](docs/docker.md#load-the-github-release-archive).
+**Docker and Compose, Linux amd64.** The [Docker guide](docs/docker.md) covers sign-in, configuration, persistent storage and upgrades. The [Compose file](https://github.com/octoleo/octogram/blob/v0.5.0/compose.yaml) pins `ghcr.io/octoleo/octogram:0.5.0`. Use the same image on [Docker Hub](https://hub.docker.com/r/octoleo/octogram) as `octoleo/octogram:0.5.0`. Both registries also publish `:v0.5.0` and `:latest`. The image includes TDLib. You can also [load it from GitHub Releases](docs/docker.md#load-the-github-release-archive).
 
 ```bash
-docker pull octoleo/octogram:0.4.0
-docker run --rm octoleo/octogram:0.4.0 doctor
+docker pull octoleo/octogram:0.5.0
+docker run --rm octoleo/octogram:0.5.0 doctor
 ```
 
-**Cargo or a checkout.** Install [TDLib](docs/tdlib.md) separately, then run `cargo install octogram --version 0.4.0 --locked` from [crates.io](https://crates.io/crates/octogram/0.4.0) or `cargo install --git https://github.com/octoleo/octogram --tag v0.4.0 --locked` from this GitHub release. For an existing checkout use `cargo install --path . --locked`.
+**Cargo or a checkout.** Install [TDLib](docs/tdlib.md) separately, then run `cargo install octogram --version 0.5.0 --locked` from [crates.io](https://crates.io/crates/octogram/0.5.0) or `cargo install --git https://github.com/octoleo/octogram --tag v0.5.0 --locked` from this GitHub release. For an existing checkout use `cargo install --path . --locked`.
 
 ## 2. Connect Telegram
+
+**Building a client for other users?** Start with [Applications](docs/applications.md).
+In managed mode, register each app and its permissions with `octogram application`,
+then enable pairing on your server. Your client presents the QR code or phone
+login and handles any extra Telegram prompts. Each installation proves possession
+of its own key and rotates credentials for the existing REST API. The Telegram
+session stays on the server. The setup below is for an operator signing in locally.
 
 For encrypted profiles, follow [named account setup](docs/operations.md#named-encrypted-accounts) and use the same `--account` on every command. The default setup below requires a protected volume.
 
@@ -111,7 +118,8 @@ independent listeners with gocryptfs, see [encrypted profiles](docs/operations.m
 
 - **Read only.** Use `--chat` once or repeat it. Grant `messages:read` for history and individual posts. Add `media:read` only when the consumer needs the files.
 - **Account-wide access.** Explicit `--all-chats` includes future cloud chats. Permissions still apply independently. `--all-scopes` includes destructive REST operations. The TDLib bridge requires a separate explicit grant. See the [grant examples and limits](docs/permissions.md).
-- **Build a client.** Discover available TDLib methods with `octogram capabilities`, then use the [account-wide bridge](docs/bridge.md) and [account update subscriptions](docs/webhooks.md#account-wide-subscriptions).
+- **Build a scoped client.** Use [Applications](docs/applications.md) for user sign-in and per-device access to selected chats and actions.
+- **Build a trusted backend.** Discover available TDLib methods with `octogram capabilities`, then use the [account-wide bridge](docs/bridge.md) and [account update subscriptions](docs/webhooks.md#account-wide-subscriptions).
 - **Receive changes.** Use a live SSE stream or [configure webhook receivers](docs/webhooks.md) for signed delivery with persistent retries. Receivers can get message IDs, normalized messages or filtered account updates.
 - **Publish.** Use [typed messages, buttons, file uploads and albums](docs/publishing.md) or grant separate bot access for callback actions.
 
