@@ -1,12 +1,14 @@
 openapi: 3.1.0
 info:
   title: OctoGram
-  version: 0.2.1
+  version: 0.3.0
   description: |
-    Each instance serves one Telegram user. Operators grant exact chat IDs or
+    Each listener serves one verified Telegram user. Local and OIDC grants
+    belong to that account. Operators grant exact chat IDs or
     opt into all supported cloud chats, separately from action permissions.
     Telegram also enforces each sender's rights.
-    Pass identifiers unchanged as decimal strings. Use HTTPS off loopback.
+    Use decimal strings for REST identifiers. The TDLib bridge follows the
+    method's native JSON types. Use HTTPS off loopback.
     JSON requests are limited to 64 KiB. If a send times out, check history
     before retrying because Telegram may already have accepted it.
 servers:

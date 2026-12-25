@@ -5,6 +5,11 @@ call the REST API with OAuth access tokens. Each subject needs a separate
 [local grant](permissions.md), even when the provider already issued every
 requested scope. The API never accepts an ID token.
 
+The operator must sign in to the intended Telegram account before issuing
+a grant. On an [upgrade from 0.2.x](changelog.md#upgrading-from-02x), recreate
+each required issuer and subject policy on the verified account. For named
+profiles, use the same `--account` on the service and all grant commands.
+
 ## Configure the provider
 
 1. Register OctoGram as an API with a dedicated audience and the [scopes](permissions.md)

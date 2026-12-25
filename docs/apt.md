@@ -70,9 +70,24 @@ Use that same account and state directory when managing tokens.
 
 ## Upgrade or remove
 
+**Before upgrading from 0.2.x**, run `octogram token list` as the service
+user with the old binary. Record each required policy privately. See the
+[0.3.0 upgrade steps](changelog.md#upgrading-from-02x) for grant replacement.
+
+For a running installation using the packaged user service, run these
+commands from the service user's shell.
+
 ```bash
-sudo apt-get update && sudo apt-get install --only-upgrade octogram
+sudo apt-get update &&
+sudo apt-get install --only-upgrade octogram &&
+octogram --version &&
+octogram doctor &&
+systemctl --user daemon-reload &&
+systemctl --user restart octogram.service
 ```
+
+Once `curl -fsS http://127.0.0.1:8787/healthz` reports readiness, check
+the [grants](permissions.md) and verify a permitted request from each consumer.
 
 Run `sudo apt-get remove octogram` to uninstall. Other OctoLeo applications
 may share the source and keyring. Removing the package leaves your user data

@@ -4,7 +4,7 @@ The default origin is `http://127.0.0.1:8787`. Use HTTPS for remote calls.
 Import [openapi.yaml](openapi.yaml) into your API client for request and response schemas.
 Use one `Authorization: Bearer` header per request. The three message media routes also accept a [temporary signed URL](media.md) in place of this header. All routes except `GET /healthz` require a grant. A valid token cannot access IDs outside that grant. The TDLib client route validates every operation against its pinned catalog.
 
-For an account-wide application, see [calling a reviewed TDLib method](bridge.md). Only an explicit `tdlib:client` grant can use `POST /v1/tdlib/{method}`.
+Each listener serves one [Telegram account](operations.md#named-encrypted-accounts). Grants belong to that account. For an account-wide application, see [calling a reviewed TDLib method](bridge.md). The bridge requires both `--all-chats` and explicit `tdlib:client`. Creation methods also require `chats:create`.
 
 ## Read and paginate
 
@@ -36,7 +36,7 @@ request_octogram "$base/chats/$chat/messages?limit=25&kind=audio"
 | `GET /v1/chats/{id}/sponsors` | [Channel display data and interactions](channel-display.md) |
 
 - For account-wide discovery, pass `limit` (1–100) and `offset` (default 0) to `GET /v1/chats`. Follow `next_offset` until null. Explicit chat lists retain their unpaged default.
-- IDs are decimal strings in the HTTP responses. Keep the sign. Message IDs are TDLib IDs, which can differ from numbers in public Telegram links. Always use the pair of chat ID and message ID.
+- IDs are decimal strings in normalized REST responses. Keep the sign. The TDLib bridge returns native JSON types. Message IDs are TDLib IDs, which can differ from numbers in public Telegram links. Always use the pair of chat ID and message ID.
 - Results run newest to oldest. Request 1–100 entries with `limit` (default 30). Reuse `next_before` as the exclusive `before` cursor, keeping all other filters unchanged. Stop when the cursor is null. A short page can have a successor.
 - Set `q` to URL-encoded search text and `kind` to `audio`, `voice`, `document`, `photo` or `video`. Omit both for normal history. A text attachment is a document.
 - Message dates are Unix seconds. Plain text is in `text`, attachment descriptions in `caption`. The `media` object contains metadata, never a raw file ID or local path. The [PHP and Node.js clients](../examples/README.md) demonstrate paging and downloading files.
