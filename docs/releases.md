@@ -33,8 +33,13 @@ the tag in advance. GitHub creates it when CI publishes the release.
   for `octoleo/octogram`, workflow `ci.yml`, environment `crates-io`. Once
   configured, revoke and remove the bootstrap secret. Without the secret,
   an existing crate uses the [Rust project's OIDC action](https://github.com/rust-lang/crates-io-auth-action).
+- Create a public [Docker Hub repository](https://hub.docker.com/r/octoleo/octogram).
+  Set Actions secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` at repository
+  level or make the organization secrets available to this repository. The
+  account needs push access to `octoleo/octogram`. The Docker Hub job receives
+  these credentials only after the GitHub release is public.
 - GitHub Actions needs permission to write releases and publish packages.
-  Only the image publishing job requests `packages: write`. It uses the
+  The image publishing jobs request `packages: write`. GHCR uses the
   workflow's built-in token. Allow the repository to publish the package
   if organization policy restricts creation. For anonymous pulls, check
   **Packages → octogram → Package settings → Change visibility** after
@@ -53,7 +58,7 @@ the tag in advance. GitHub creates it when CI publishes the release.
    previous release container on the same volume and verify databases,
    tokens, webhooks, pending retries, media and a separate host bind mount.
    In **Packaged CLI and API**, LiveTest then runs the extracted Noble archive
-   with two real Telegram accounts. This step must succeed before staging.
+   with two real Telegram accounts managed by one listener. This step must succeed before staging.
 3. Stage 16 files in a GitHub draft at the tested commit. Each APT suite
    has a Debian package, standalone archive and SHA-256 manifest. Docker has
    a compressed image archive and its own manifest. Arch has a package,
@@ -69,11 +74,11 @@ the tag in advance. GitHub creates it when CI publishes the release.
 5. Verify the draft, publish by release ID, then check the public tag,
    commit and all 16 downloads. On a transient error, read back GitHub's
    state before retrying the same draft.
-6. Publish GHCR and crates.io in independent jobs. GHCR loads the verified
-   archive, pushes `X.Y.Z` and `vX.Y.Z`, then moves `latest` only for the
-   current GitHub release. Each pull must return the same digest. A separate
-   anonymous pull reports visibility. The [Docker archive](docker.md#load-the-github-release-archive)
-   works independently of GHCR permissions.
+6. Publish GHCR, Docker Hub and crates.io independently. Both image jobs load
+   the same verified archive and compare the image ID, revision and version.
+   Each publishes `X.Y.Z` and `vX.Y.Z` without overwriting a conflicting tag,
+   then moves `latest` only for the current GitHub release. Authenticated and
+   anonymous pulls must return the expected digest for each tag.
 7. Cargo checks the GitHub tag and registry ownership metadata and runs
    `cargo publish --locked --dry-run` before a new upload. The job checks
    the public crate checksum, repository and source commit even on a retry.

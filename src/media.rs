@@ -37,7 +37,10 @@ impl MediaKind {
             Self::Stream => "stream",
             Self::Thumbnail => "thumbnail",
         };
-        format!("/v1/chats/{id}/messages/{mid}/{suffix}")
+        match crate::managed::worker_name() {
+            Some(account) => format!("/v1/accounts/{account}/chats/{id}/messages/{mid}/{suffix}"),
+            None => format!("/v1/chats/{id}/messages/{mid}/{suffix}"),
+        }
     }
 }
 

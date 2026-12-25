@@ -7,6 +7,10 @@ TDLib state. Configure OctoGram tokens, OIDC grants and webhooks on the
 destination. For a running installation, [back up the data
 volume](docker.md#back-up-and-upgrade) to preserve those settings.
 
+For [multiple accounts](managed.md#import-instead-of-signing-in), pass these
+same files to `octogram account add NAME` for each user. Then run one
+`octogram serve --managed` without bootstrap credentials.
+
 ## Prepare the package
 
 Use **one** of these commands on a trusted Linux machine. Choose a new
@@ -18,7 +22,7 @@ mode 0700. It never reads your existing server profile.
 | APT or Arch Linux | `octogram-session-setup octogram "$HOME/octogram-session"` |
 | Checkout with a release build | `bash scripts/session-setup.sh target/release/octogram "$HOME/octogram-session"` |
 | Extracted binary archive | `bash scripts/session-setup.sh ./octogram "$HOME/octogram-session"` |
-| AppImage | `./OctoGram-0.3.1-x86_64.AppImage session-setup "$HOME/octogram-session"` |
+| AppImage | `./OctoGram-0.4.0-x86_64.AppImage session-setup "$HOME/octogram-session"` |
 
 You need Bash, coreutils, OpenSSL, GnuPG, GNU tar and the executable with
 TDLib. Enter your Telegram application ID and hash, phone number, login code

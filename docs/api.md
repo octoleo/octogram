@@ -4,7 +4,12 @@ The default origin is `http://127.0.0.1:8787`. Use HTTPS for remote calls.
 Import [openapi.yaml](openapi.yaml) into your API client for request and response schemas.
 Use one `Authorization: Bearer` header per request. The three message media routes also accept a [temporary signed URL](media.md) in place of this header. All routes except `GET /healthz` require a grant. A valid token cannot access IDs outside that grant. The TDLib client route validates every operation against its pinned catalog.
 
-Each listener serves one [Telegram account](operations.md#named-encrypted-accounts). Grants belong to that account. For an account-wide application, see [calling a reviewed TDLib method](bridge.md). The bridge requires both `--all-chats` and explicit `tdlib:client`. Creation methods also require `chats:create`.
+In [managed mode](managed.md) replace `/v1` in every API path below with
+`/v1/accounts/{account}`, for example `GET /v1/accounts/work/chats`.
+Use the returned media links directly. `/healthz` stays at the root and
+checks aggregate readiness. Unqualified paths require a configured default
+account in managed mode. Single-account deployments keep their existing URLs.
+Grants belong to the selected Telegram user. For an account-wide application, see [calling a reviewed TDLib method](bridge.md). The bridge requires both `--all-chats` and explicit `tdlib:client`. Creation methods also require `chats:create`.
 
 ## Read and paginate
 

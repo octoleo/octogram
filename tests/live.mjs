@@ -27,8 +27,8 @@ function step(name) {
   phase = name;
   console.log('LiveTest - ' + name);
 }
-async function eventually(check) {
-  for (let i = 0; i < 60; i++) {
+async function eventually(check, attempts = 60) {
+  for (let i = 0; i < attempts; i++) {
     abort.signal.throwIfAborted();
     if (receiverError) throw Error('receiver');
     if (await check()) return;
@@ -73,11 +73,41 @@ function receiver(req, res) {
   });
 }
 
+let manager, closed, origin;
+
+function control(...args) {
+  return JSON.parse(execFileSync(exe,['--state-dir',root,'account',...args],{
+    encoding:'utf8',timeout:50000,stdio:['ignore','pipe','pipe']
+  }));
+}
+
+async function launchManager() {
+  manager = spawn(exe,['--state-dir',root,'serve','--managed','--listen','127.0.0.1:0'],
+    {stdio:['ignore','ignore','pipe']});
+  closed = once(manager,'close');
+  let log = '';
+  manager.stderr.on('data', buf => {
+    log = (log + buf).slice(-2048);
+    const addr = log.match(/OctoGram listening on (127\.0\.0\.1:[0-9]+)/);
+    if (addr) origin = 'http://' + addr[1];
+  });
+  await eventually(()=>{assert(manager.exitCode===null); return !!origin;});
+}
+
+async function stopManager() {
+  if (!manager || manager.exitCode!==null) return;
+  manager.kill('SIGTERM');
+  const kill = setTimeout(()=>manager.kill('SIGKILL'),45000);
+  try {await closed;} finally {clearTimeout(kill);}
+}
+
 class Account {
   constructor(role, id) {
-    this.dir = root + '/' + role;
+    this.name = role;
+    this.dir = root + '/managed/' + role + '/state/session';
+    this.prefix = '/v1/accounts/' + role;
     this.id = id;
-    this.args = ['--state-dir',this.dir];
+    this.args = ['--state-dir',root,'--managed-account',role];
     this.grants = [];
     assert(/^[1-9][0-9]*$/.test(id) && Number.isSafeInteger(Number(id)));
     assert(readFileSync(this.dir+'/account','utf8') === id);
@@ -101,16 +131,12 @@ class Account {
     await this.launch();
   }
   async launch() {
-    this.url=undefined;
-    this.child = spawn(exe,[...this.args,'serve','--listen','127.0.0.1:0'],{stdio:['ignore','ignore','pipe']});
-    this.exited = once(this.child, 'close');
-    let log = '';
-    this.child.stderr.on('data', buf => {
-      log = (log + buf).slice(-2048);
-      const addr = log.match(/OctoGram listening on (127\.0\.0\.1:[0-9]+)/);
-      if (addr) this.url = 'http://' + addr[1];
-    });
-    await eventually(() => { assert(this.child.exitCode === null); return !!this.url; });
+    this.url=origin;
+    if (control('status',this.name).status==='disabled') control('add',this.name);
+    await eventually(()=>{
+      assert(manager.exitCode === null);
+      return control('status',this.name).status==='ready';
+    },240);
     const health = await fetch(this.url+'/healthz',{signal:AbortSignal.timeout(5000)});
     assert(health.ok);
     await health.body?.cancel();
@@ -123,7 +149,7 @@ class Account {
       headers['content-type']='application/json';
       body = JSON.stringify(body);
     }
-    const response = await fetch(this.url+'/v1'+path,{method,headers,body,
+    const response = await fetch(this.url+this.prefix+path,{method,headers,body,
         redirect:'error',signal:cleaning ? AbortSignal.timeout(30000) :
           AbortSignal.any([abort.signal,AbortSignal.timeout(135000)])});
     if (expected !== null) {
@@ -141,14 +167,9 @@ class Account {
     return result;
   }
   async stop() {
-    if (this.child && this.child.exitCode === null) {
-      this.child.kill('SIGTERM');
-      const kill = setTimeout(() => this.child.kill('SIGKILL'),45000);
-      try { await this.exited; } finally { clearTimeout(kill); }
-    }
+    control('remove',this.name);
   }
   async shutdown() {
-    await this.stop();
     for (const id of this.grants) this.cli(['token','revoke',id]);
   }
 }
@@ -218,13 +239,13 @@ async function documentTest(a,b,group) {
   const peer = await observe(b,group,run+' file');
   const path = '/chats/'+group+'/messages/'+peer.id+'/media';
   const signed = await b.request(path+'/sign','POST',{kind:'download',expires_in:60});
-  assert(signed.url.startsWith('/v1'+path+'?ticket='));
+  assert(signed.url.startsWith(b.prefix+path+'?ticket='));
   const response = await fetch(b.url+signed.url,{redirect:'error',signal:AbortSignal.timeout(90000)});
   assert(response.ok && await response.text()===run);
   await erase();
 }
 async function pollTest(a,b,group) {
-  const url=b.url+'/v1/chats/'+group+'/events';
+  const url=b.url+b.prefix+'/chats/'+group+'/events';
   const stream=await fetch(url,{headers:{authorization:'Bearer '+b.token},
       signal:AbortSignal.any([abort.signal,AbortSignal.timeout(90000)])});
   assert(stream.ok);
@@ -298,7 +319,7 @@ async function main() {
   const {channel,group}=cfg;
   assert(cfg.a!==cfg.b && channel!==group);
   for (const id of [group,channel]) assert(/^-[1-9][0-9]*$/.test(id) && Number.isSafeInteger(Number(id)));
-  const a=new Account('a',cfg.a), b=new Account('b',cfg.b);
+  const a=new Account('alice',cfg.a), b=new Account('bob',cfg.b);
   const socket=b.dir+'/receiver.sock';
   assert(Buffer.byteLength(socket)<108);
   const server=createServer(receiver);
@@ -306,7 +327,8 @@ async function main() {
   const common={chat:Number(channel),events:['new','edited','deleted']};
   let failed=false;
   try {
-    step('two independent authorizations');
+    step('managed listener and two independent authorizations');
+    await launchManager();
     await a.start(); await b.start();
     step('account and chat authorization boundaries');
     await a.request('/chats?limit=1','GET',undefined,null,[401]);
@@ -366,6 +388,7 @@ async function main() {
     for (const erase of [...cleanup].reverse()) {
       try {await erase();} catch {failed=true;}
     }
+    await stopManager();
     for (const user of [b,a]) {
       try {await user.shutdown();} catch {failed=true;}
     }

@@ -11,7 +11,10 @@ ID returned by `getMe`. Every local and OIDC grant records this ID as
 `account_id`. Each lookup, media recheck and revocation checks the grant
 against the selected account. A missing or mismatched pin prevents access.
 
-Install [encrypted account support](operations.md#named-encrypted-accounts) first. Use the same account name for setup, service startup and token management.
+In [managed mode](managed.md), use `octogram --managed-account work token create`
+with the grant options below and call `/v1/accounts/work/...`.
+
+For a separate encrypted listener, install [encrypted account support](operations.md#named-encrypted-accounts) first. Use the same account name for setup, service startup and token management.
 For a named account called `work`, run these commands in order.
 
 ```sh

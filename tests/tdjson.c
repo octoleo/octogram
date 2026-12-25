@@ -11,6 +11,30 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static char queue[8][1024], result[1024];
 static unsigned head, tail;
 
+// Each managed worker has its own TDLib client. Use its actual database
+// directory, including any imported session subdirectory, for fixture state.
+static char managed_root[512];
+
+static void managed_parameters(const char *request) {
+    const char field[] = "\"database_directory\":\"";
+    const char *start = strstr(request, field);
+    assert(start);
+    start += sizeof field - 1;
+    const char *end = strstr(start, "/db\"");
+    assert(end && (size_t)(end - start) < sizeof managed_root);
+    memcpy(managed_root, start, end - start);
+    managed_root[end - start] = '\0';
+    assert(strstr(managed_root, "/alice/") || strstr(managed_root, "/bob/"));
+}
+
+static int managed_flag(const char *name) {
+    if (!*managed_root) return 0;
+    char path[640];
+    int n = snprintf(path, sizeof path, "%s/db/%s", managed_root, name);
+    assert(n > 0 && (size_t)n < sizeof path);
+    return access(path, F_OK) == 0;
+}
+
 static void emit(long id, const char *fields) {
     assert(tail - head < 8);
     char extra[64] = "";
@@ -46,6 +70,7 @@ void td_send(int client, const char *request) {
     } else if (CALL("setTdlibParameters")) {
         assert(strstr(request, "\"api_id\":12345,") && strstr(request, "\"database_encryption_key\":\""));
         assert(strstr(request, "\"use_secret_chats\":false"));
+        if (!strcmp(mode, "managed")) managed_parameters(request);
         if (!strcmp(mode, "rejected")) {
             emit(id, "\"@type\":\"error\",\"code\":401,\"message\":\"private-error-details\"");
         } else {
@@ -55,13 +80,13 @@ void td_send(int client, const char *request) {
             emit(id, "\"@type\":\"ok\"");
         }
     } else if (CALL("getMe")) {
-        if (!strcmp(mode,"revoked")) {
+        if (!strcmp(mode,"revoked") || managed_flag("revoked")) {
             STATE("LoggingOut");
             STATE("Closing");
             STATE("Closed");
         } else if (!strcmp(mode, "bot"))
             emit(id, "\"@type\":\"user\",\"id\":7,\"type\":{\"@type\":\"userTypeBot\"}");
-        else if (!strcmp(mode, "second"))
+        else if (!strcmp(mode, "second") || strstr(managed_root, "/bob/"))
             emit(id, "\"@type\":\"user\",\"id\":8,\"type\":{\"@type\":\"userTypeRegular\"}");
         else
             emit(id, "\"@type\":\"user\",\"id\":7,\"type\":{\"@type\":\"userTypeRegular\"},"
@@ -71,7 +96,7 @@ void td_send(int client, const char *request) {
         emit(id, "\"@type\":\"chat\",\"id\":-1000000000007,\"title\":\"News\","
                  "\"type\":{\"@type\":\"chatTypeSupergroup\",\"supergroup_id\":7,\"is_channel\":true}");
     } else if (CALL("getActiveSessions")) {
-        if (!strcmp(mode, "offline"))
+        if (!strcmp(mode, "offline") || managed_flag("offline"))
             emit(id, "\"@type\":\"error\",\"code\":500,\"message\":\"private-error-details\"");
         else
             emit(id, "\"@type\":\"sessions\",\"sessions\":[{\"@type\":\"session\",\"is_current\":true}]");
@@ -106,7 +131,7 @@ void td_send(int client, const char *request) {
                          "\"@type\":\"file\",\"id\":81,\"size\":1048576,"
                          "\"local\":{\"path\":\"%s/files/partial\",\"is_downloading_completed\":false,"
                          "\"download_offset\":65536,\"downloaded_prefix_size\":4}",
-                         getenv("OCTOGRAM_STATE_DIR"));
+                         *managed_root ? managed_root : getenv("OCTOGRAM_STATE_DIR"));
         assert(n > 0 && (size_t)n < sizeof fields);
         emit(id, fields);
     } else {

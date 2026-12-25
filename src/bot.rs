@@ -23,11 +23,19 @@ pub struct Bot {
 }
 
 impl Bot {
-    pub fn configured() -> Result<Option<Self>> {
-        let token = match env::var("OCTOGRAM_BOT_TOKEN") {
-            Ok(token) if !token.is_empty() => token,
-            Ok(_) | Err(env::VarError::NotPresent) => return Ok(None),
-            Err(_) => anyhow::bail!("Invalid OCTOGRAM_BOT_TOKEN"),
+    pub fn configured(root: &std::path::Path) -> Result<Option<Self>> {
+        let token = if crate::managed::worker_name().is_some() {
+            let Some(token) = crate::config::read_private(&root.join(".octogram-bot-token"))?
+            else {
+                return Ok(None);
+            };
+            token.trim_end().to_owned()
+        } else {
+            match env::var("OCTOGRAM_BOT_TOKEN") {
+                Ok(token) if !token.is_empty() => token,
+                Ok(_) | Err(env::VarError::NotPresent) => return Ok(None),
+                Err(_) => anyhow::bail!("Invalid OCTOGRAM_BOT_TOKEN"),
+            }
         };
         ensure!(
             token.len() <= 256

@@ -1,5 +1,8 @@
 # Operating OctoGram
 
+For one listener serving several Telegram users, see [managed accounts](managed.md).
+The following setup covers a single Telegram login per service.
+
 ## Startup and service management
 
 For an existing encrypted package, [import the session](sessions.md) on
@@ -35,7 +38,7 @@ systemctl --user start octogram.service
 
 Run `octogram healthcheck` to test the local listener without opening TDLib or the account database. Specify `--listen` if using a custom port.
 
-Only `setup` and `login` prompt for Telegram authentication. A service that loses
+In single-account mode, only `setup` and `login` prompt for Telegram authentication. A service that loses
 its session exits. End a compromised session from **Telegram → Settings →
 Devices** and revoke all affected API grants. Changing the account requires a
 separate directory so existing permissions cannot follow it.
@@ -67,7 +70,7 @@ octogram --account personal serve --listen 127.0.0.1:8788
 `OCTOGRAM_ACCOUNT` is equivalent to `--account`. Names use letters, digits,
 underscores and hyphens. Route each listener separately at your reverse
 proxy. HTTP callers cannot switch profiles. The default hardened systemd
-unit and the Docker example are for the default unnamed directory.
+unit and the Docker example are for the default unnamed directory or managed mode.
 Named profiles need permission to mount FUSE and a mount namespace shared
 with their administrative CLI. Do not grant a container broad privileges
 to enable FUSE. In a restricted service, supply a private encrypted
@@ -116,6 +119,8 @@ Shell commands need the same variables exported separately. Do not add
 | Name | Meaning |
 | --- | --- |
 | `OCTOGRAM_STATE_DIR` or `--state-dir` | Defaults to `$XDG_STATE_HOME/octogram` or `~/.local/state/octogram`. Must be private and owned by the service user. |
+| `OCTOGRAM_MANAGED` or `serve --managed` | Start the [multi-account service](managed.md). |
+| `OCTOGRAM_DEFAULT_ACCOUNT` or `serve --managed --default-account` | Route unqualified API calls to one registered account. Omit to require an account in each URL. |
 | `OCTOGRAM_ACCOUNT` or `--account` | Select a named encrypted profile. Omit for the default single-account directory. |
 | `OCTOGRAM_KEY_DIR` | Directory for named profile keys. Defaults to `~/.config/octogram/keys`. Keep it outside the state tree. |
 | `OCTOGRAM_LISTEN` or `serve --listen` | Socket address. Defaults to `127.0.0.1:8787`. |

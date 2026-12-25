@@ -16,6 +16,7 @@ use std::{
 
 const MAX_INPUT: u64 = 256 * 1024 * 1024;
 const MAX_PLAIN: u64 = 512 * 1024 * 1024;
+const STAGING: &str = ".octogram-import-";
 const MARKER: &str = ".octogram-imported";
 
 #[derive(Args)]
@@ -61,22 +62,42 @@ impl Import {
             return Ok(());
         }
         let root = &state.root;
-        let guard = File::open(root)?;
-        guard
-            .try_lock()
-            .context("A session import is in progress")?;
         // An existing account always wins, even if an old URL or secret mount
         // is no longer available. Never replace a partial or revoked profile.
         if state.account_root()?.join("account").try_exists()? {
             return Ok(());
         }
+        state.guard.try_lock().context("Account is in use")?;
         ensure!(
             !state.signed_out()?,
             "Telegram signed out. Run octogram setup to authorize this profile again."
         );
         for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            // Only reclaim a marked directory created by this importer, under
+            // the exclusive profile lock. An interrupted extraction can hold a
+            // partial Telegram database and must not prevent a safe retry.
+            if entry.file_type()?.is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(STAGING))
+                    .is_some_and(|suffix| {
+                        suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+            {
+                let path = entry.path();
+                config::check_private_dir(&path)?;
+                if config::read_private(&path.join(".owner"))?.as_deref()
+                    == Some("octogram-session-v1")
+                {
+                    fs::remove_dir_all(path)?;
+                    continue;
+                }
+            }
             ensure!(
-                entry?.file_name() == "accounts",
+                entry.file_type()?.is_dir()
+                    && matches!(entry.file_name().to_str(), Some("accounts" | "managed")),
                 "Session import requires an empty account directory"
             );
         }
@@ -85,8 +106,19 @@ impl Import {
                 .as_deref()
                 .context("Session import requires --session-key-file")?,
         )?;
-        let work = tempfile::tempdir_in(root)?;
+        let work = tempfile::Builder::new()
+            .prefix(STAGING)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)?;
         let dir = work.path();
+        let mut owner = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(".owner"))?;
+        owner.write_all(b"octogram-session-v1")?;
+        owner.sync_all()?;
+        drop(owner);
         let mut file = File::create_new(dir.join("bundle.gpg"))?;
         match (&self.session_file, &self.session_url) {
             (Some(path), None) => {
@@ -98,9 +130,8 @@ impl Import {
             _ => bail!("Set exactly one of --session-file and --session-url"),
         }
         drop(file);
-        decrypt(dir, key)?;
         let profile = self.session_profile.as_deref().unwrap_or("a");
-        let selected = extract(dir, profile)?;
+        let selected = extract(dir, decrypt(dir, key)?, profile)?;
         let id = config::account_id(&selected)?.to_string();
         config::validate_bundle(&selected)?;
         if dir.join("targets.json").is_file() {
@@ -115,7 +146,12 @@ impl Import {
             "Account changed during session import"
         );
         fs::rename(selected, root.join("session"))?;
-        guard.sync_all()?;
+        File::open(root)?.sync_all()?;
+        work.close()?;
+        state
+            .guard
+            .try_lock_shared()
+            .context("Could not share the imported account")?;
         Ok(())
     }
 }
@@ -210,46 +246,71 @@ fn checked(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(output)?)
 }
 
-fn decrypt(dir: &Path, key: File) -> Result<()> {
-    let status = checked(Command::new("gpg").current_dir(dir).stdin(key).args([
-        "--no-options",
-        "--homedir",
-        ".",
-        "--batch",
-        "--pinentry-mode",
-        "loopback",
-        "--no-autostart",
-        "--no-symkey-cache",
-        "--passphrase-fd",
-        "0",
-        "--status-fd",
-        "1",
-        "--max-output",
-        &MAX_PLAIN.to_string(),
-        "--output",
-        "bundle.tar",
-        "--decrypt",
-        "bundle.gpg",
-    ]))?;
+fn decrypt(dir: &Path, key: File) -> Result<File> {
+    // A LiveTest tar contains both accounts. Keep plaintext anonymous so even
+    // an interrupted import cannot leave the second login in a data volume.
+    let plain = tempfile::tempfile_in(dir)?;
+    let result = Command::new("gpg")
+        .env_clear()
+        .current_dir(dir)
+        .stdin(key)
+        .stdout(plain.try_clone()?)
+        .stderr(Stdio::null())
+        .args([
+            "--no-options",
+            "--homedir",
+            ".",
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--no-autostart",
+            "--no-symkey-cache",
+            "--passphrase-fd",
+            "0",
+            "--status-file",
+            "status",
+            "--max-output",
+            &MAX_PLAIN.to_string(),
+            "--output",
+            "-",
+            "--decrypt",
+            "bundle.gpg",
+        ])
+        .status()
+        .context("Session import requires gpg")?;
+    ensure!(
+        result.success(),
+        "Session decryption failed. Check the archive and key."
+    );
+    let mut status = String::new();
+    File::open(dir.join("status"))?
+        .take(65536)
+        .read_to_string(&mut status)?;
     ensure!(
         status.lines().any(|s| s == "[GNUPG:] DECRYPTION_OKAY")
             && status.lines().any(|s| s == "[GNUPG:] GOODMDC"),
         "Expected an integrity-protected encrypted session"
     );
-    Ok(())
+    Ok(plain)
 }
 
-fn extract(dir: &Path, profile: &str) -> Result<PathBuf> {
+fn extract(dir: &Path, mut plain: File, profile: &str) -> Result<PathBuf> {
     // List absolute paths verbatim and reject escaped names. Use the same
     // immutable, integrity-checked input for listing and extraction.
-    let listing = checked(Command::new("tar").current_dir(dir).args([
-        "--list",
-        "--verbose",
-        "--numeric-owner",
-        "--absolute-names",
-        "--quoting-style=c",
-        "--file=bundle.tar",
-    ]))?;
+    plain.rewind()?;
+    let listing = checked(
+        Command::new("tar")
+            .current_dir(dir)
+            .stdin(plain.try_clone()?)
+            .args([
+                "--list",
+                "--verbose",
+                "--numeric-owner",
+                "--absolute-names",
+                "--quoting-style=c",
+                "--file=-",
+            ]),
+    )?;
     let mut entries = HashSet::new();
     let mut total = 0;
     for line in listing.lines() {
@@ -286,13 +347,14 @@ fn extract(dir: &Path, profile: &str) -> Result<PathBuf> {
         );
     }
 
+    plain.rewind()?;
     let mut tar = Command::new("tar");
-    tar.current_dir(dir).args([
+    tar.current_dir(dir).stdin(plain).args([
         "--extract",
         "--no-same-owner",
         "--no-same-permissions",
         "--keep-old-files",
-        "--file=bundle.tar",
+        "--file=-",
         "--",
     ]);
     let name = if entries.contains("session") {
