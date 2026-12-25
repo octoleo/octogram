@@ -90,7 +90,7 @@ jq -e '.status == "ready"' "$work/body" >/dev/null
 cli account list | jq -e 'length == 0' >/dev/null
 (
     export TELEGRAM_API_ID=12345 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
-    cli account add alice
+    cli account add alice | jq -se 'length == 1 and .[0].name == "alice"' >/dev/null
     OCTOGRAM_FIXTURE=second "$binary" --state-dir "$work/session" setup
 )
 # Import a sealed single-account session. Subsequent starts have no inputs.
@@ -150,6 +150,7 @@ request 401 "${signed/\/alice\//\/bob\/}" '' --range 65536-65539
 alice_pid=$(cli account status alice | jq -er '.pid')
 bob_pid=$(cli account status bob | jq -er '.pid')
 [[ $(awk '/^PPid:/ {print $2}' "/proc/$alice_pid/status") == "$pid" ]]
+[[ $(awk '/^NSpgid:/ {print $NF}' "/proc/$alice_pid/status") == "$alice_pid" ]]
 kill -KILL "$alice_pid"
 request 200 "$bchats" "$b"
 wait_for alice ready "$alice_pid"
@@ -197,11 +198,27 @@ request 401 "$bchats" "$b"
 request 200 "$achats" "$a"
 
 # Confirmed Telegram logout erases only Bob's imported state and access DB.
+printf '%s\n' '12345:test_token' > "$bob/.octogram-bot-token"
 touch "$bob/db/revoked"
 cli account restart bob
 wait_for bob signed_out
-[[ ! -e $bob/db && ! -e $bob/credentials.json && ! -e $bob/access.sqlite3 ]]
+[[ ! -e $bob/db && ! -e $bob/credentials.json && ! -e $bob/.octogram-bot-token && ! -e $bob/access.sqlite3 ]]
 request 200 "$achats" "$a"
 request 200 /healthz ''
+stop
+
+# A mismatched pin must also block local writes to an enabled profile.
+sed -i 's/"account_id":7/"account_id":8/' "$base/managed/alice/enabled.json"
+wait_for alice invalid
+if cli --managed-account alice "${grant[@]}" >/dev/null 2>&1; then exit 1; fi
+if printf '[]' | cli --managed-account alice webhook configure >/dev/null 2>&1; then exit 1; fi
+
+# A damaged registration is not an empty, healthy installation.
+cli account remove bob >/dev/null
+printf '{' > "$base/managed/alice/enabled.json"
+start
+wait_for alice invalid
+request 503 /healthz ''
+request 404 "$achats" "$a"
 stop
 echo 'Verified managed routing, grants, media, worker recovery, restart and isolated logout.'

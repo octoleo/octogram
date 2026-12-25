@@ -16,6 +16,7 @@ use std::{
 
 const MAX_INPUT: u64 = 256 * 1024 * 1024;
 const MAX_PLAIN: u64 = 512 * 1024 * 1024;
+const STAGING: &str = ".octogram-import-";
 const MARKER: &str = ".octogram-imported";
 
 #[derive(Args)]
@@ -73,6 +74,27 @@ impl Import {
         );
         for entry in fs::read_dir(root)? {
             let entry = entry?;
+            // Only reclaim a marked directory created by this importer, under
+            // the exclusive profile lock. An interrupted extraction can hold a
+            // partial Telegram database and must not prevent a safe retry.
+            if entry.file_type()?.is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(STAGING))
+                    .is_some_and(|suffix| {
+                        suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+            {
+                let path = entry.path();
+                config::check_private_dir(&path)?;
+                if config::read_private(&path.join(".owner"))?.as_deref()
+                    == Some("octogram-session-v1")
+                {
+                    fs::remove_dir_all(path)?;
+                    continue;
+                }
+            }
             ensure!(
                 entry.file_type()?.is_dir()
                     && matches!(entry.file_name().to_str(), Some("accounts" | "managed")),
@@ -84,8 +106,19 @@ impl Import {
                 .as_deref()
                 .context("Session import requires --session-key-file")?,
         )?;
-        let work = tempfile::tempdir_in(root)?;
+        let work = tempfile::Builder::new()
+            .prefix(STAGING)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)?;
         let dir = work.path();
+        let mut owner = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(".owner"))?;
+        owner.write_all(b"octogram-session-v1")?;
+        owner.sync_all()?;
+        drop(owner);
         let mut file = File::create_new(dir.join("bundle.gpg"))?;
         match (&self.session_file, &self.session_url) {
             (Some(path), None) => {

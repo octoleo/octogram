@@ -7,6 +7,10 @@ TDLib state. Configure OctoGram tokens, OIDC grants and webhooks on the
 destination. For a running installation, [back up the data
 volume](docker.md#back-up-and-upgrade) to preserve those settings.
 
+For [multiple accounts](managed.md#import-instead-of-signing-in), pass these
+same files to `octogram account add NAME` for each user. Then run one
+`octogram serve --managed` without bootstrap credentials.
+
 ## Prepare the package
 
 Use **one** of these commands on a trusted Linux machine. Choose a new

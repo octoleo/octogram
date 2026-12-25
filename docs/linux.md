@@ -84,7 +84,7 @@ coreutils and the OpenSSL CLI.
 ```
 
 Run the CLI directly. The service uses the same private Linux state
-directory as the installed binary. Run one process per account.
+directory as the installed binary. Use [managed mode](managed.md) for multiple accounts on one port.
 
 ```bash
 ./OctoGram-0.4.0-x86_64.AppImage setup

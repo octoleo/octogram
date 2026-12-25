@@ -24,15 +24,19 @@ pub fn private_dir(dir: Option<PathBuf>) -> Result<PathBuf> {
         .recursive(true)
         .mode(0o700)
         .create(&path)?;
-    let metadata = fs::symlink_metadata(&path)?;
-    let probe = tempfile::tempfile_in(&path)?;
+    check_private_dir(&path)?;
+    Ok(path.canonicalize()?)
+}
+
+pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no arguments and always returns the effective UID.
+    let uid = unsafe { libc::geteuid() };
     ensure!(
-        metadata.is_dir()
-            && metadata.uid() == probe.metadata()?.uid()
-            && metadata.permissions().mode() & 0o077 == 0,
+        metadata.is_dir() && metadata.uid() == uid && metadata.permissions().mode() & 0o077 == 0,
         "Use a private, owned directory with permissions 0700 and no symlink"
     );
-    Ok(path.canonicalize()?)
+    Ok(())
 }
 
 pub(crate) fn read_private(path: &Path) -> Result<Option<String>> {

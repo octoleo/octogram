@@ -2,6 +2,7 @@
 # Provision a new, dedicated test installation using OctoGram's own sign-in.
 set -euo pipefail
 umask 077
+unset TAR_OPTIONS
 [[ $# == 2 && -t 0 ]] || { echo 'Usage from a terminal: bash scripts/live-setup.sh BINARY NEW_PRIVATE_DIRECTORY' >&2; exit 2; }
 exe=$(command -v -- "$1")
 out=$2

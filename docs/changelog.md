@@ -1,5 +1,18 @@
 # OctoGram release notes
 
+## 0.4.0
+
+- Run [multiple accounts](managed.md) on one port in a single container or
+  systemd service. Each account has a dedicated TDLib process, local grants,
+  media links and webhook queue. Add, inspect, restart or disable it from the CLI.
+- Import individual session packages from local files or HTTPS. Keep using
+  existing single-account installations without changing their configuration.
+- Protect active databases during import and logout. Finish interrupted cleanup
+  without deleting other accounts. Verify recovery after a worker crash and
+  run the two-user Telegram suite through the shared listener.
+- Pull the same tested Linux amd64 image from [Docker Hub](https://hub.docker.com/r/octoleo/octogram)
+  or GHCR. Both publish `0.4.0`, `v0.4.0` and `latest`.
+
 ## 0.3.1
 
 - Create a [single-account session package](sessions.md) at a trusted terminal.

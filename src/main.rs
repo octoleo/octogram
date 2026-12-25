@@ -161,7 +161,7 @@ fn main() -> Result<()> {
     if let Some(name) = cli.managed_account.as_deref() {
         let profile = managed::Profile::existing(&base, name)?;
         match cli.command {
-            Command::Token { .. } | Command::Webhook { .. } => {}
+            Command::Token { .. } | Command::Webhook { .. } => profile.verify_identity()?,
             Command::Setup | Command::Login | Command::Chats { .. } => {
                 _lease = Some(profile.lease()?);
                 ensure!(
@@ -210,10 +210,18 @@ fn main() -> Result<()> {
         _ => storage::OpenMode::Existing,
     };
     let state = storage::Storage::open(base, cli.account.as_deref(), mode)?;
+    let signed_in = matches!(cli.command, Command::Setup | Command::Login);
     let result = runtime.block_on(execute(cli.command, Some(&state)));
     // Drop connections and join blocking SQLite work before unmount or purge.
     drop(runtime);
     state.finish()?;
+    if signed_in && result.is_ok() {
+        if let Some(name) = cli.managed_account {
+            println!("Signed in. Run 'octogram account add {name}' to resume service.");
+        } else {
+            println!("Signed in. Run 'octogram chats' to find chat IDs, then 'octogram serve'.");
+        }
+    }
     result
 }
 
@@ -318,9 +326,7 @@ async fn run_connected(
         me["id"].as_i64().context("Missing Telegram user ID")?,
     )?;
     match cmd {
-        Command::Setup | Command::Login => {
-            println!("Signed in. Run 'octogram chats' to find chat IDs, then 'octogram serve'.");
-        }
+        Command::Setup | Command::Login => {}
         Command::Chats { limit } => list_chats(td.as_ref(), limit).await?,
         Command::Serve { oidc_only, .. } | Command::Worker { oidc_only, .. } => {
             // TDLib can satisfy getMe from disk. Before opening the listener or

@@ -1,6 +1,6 @@
 # Run OctoGram with Docker
 
-The Linux amd64 image contains OctoGram, TDLib, GnuPG, GNU tar and their runtime dependencies from Debian 13 Trixie. It runs as UID and GID 10001 without a shell or package manager. Use Docker Engine with the Compose plugin. Each account gets a separate project, data directory and host port.
+The Linux amd64 image contains OctoGram, TDLib, GnuPG, GNU tar and their runtime dependencies from Debian 13 Trixie. It runs as UID and GID 10001 without a shell or package manager. Use Docker Engine with the Compose plugin. Use [managed accounts](managed.md#start-with-docker-compose) to serve several accounts in one container on one port. The single-account setup below remains the default.
 
 ## Install and sign in
 
@@ -14,7 +14,7 @@ curl -fsSLO "$base/compose.import.yaml"
 curl -fsSLO "$base/.env.example"
 ```
 
-Compose pins `ghcr.io/octoleo/octogram:0.4.0`. The tags `v0.4.0` and `latest` are also available. If registry access fails, [load the GitHub release archive](#load-the-github-release-archive) or [sign in to GHCR](#registry-access).
+Compose pins `ghcr.io/octoleo/octogram:0.4.0`. [Docker Hub](https://hub.docker.com/r/octoleo/octogram) publishes the same image. To select it, set `OCTOGRAM_IMAGE=octoleo/octogram:0.4.0` in your project's `.env`. Both registries publish `0.4.0`, `v0.4.0` and `latest`. You can also [load the GitHub release archive](#load-the-github-release-archive).
 
 ```bash
 docker compose pull
@@ -54,7 +54,9 @@ Save `OCTOGRAM_DATA_DIR=/srv/octogram/data` in the project’s private `.env` fo
 
 With the default `OCTOGRAM_STATE_DIR=/var/lib/octogram/state`, preserve the **entire parent mount**. For the bind example, the paths below are relative to `/srv/octogram/data/`.
 
-For imported accounts, replace `state/` in this table with `state/session/`. Its `.octogram-imported` file marks the completed import. Leave `OCTOGRAM_STATE_DIR` unchanged. OctoGram automatically locates the active account.
+For managed mode, preserve every directory under `state/managed/`. Each account has [its own copy of the following data](managed.md#persistent-data-and-trust-boundary) under `state/managed/NAME/state/` or `state/managed/NAME/state/session/` after import.
+
+For single imported accounts, replace `state/` in this table with `state/session/`. Its `.octogram-imported` file marks the completed import. Leave `OCTOGRAM_STATE_DIR` unchanged. OctoGram automatically locates the active account.
 
 | Relative path | Contents |
 | --- | --- |
@@ -127,7 +129,7 @@ The standard package needs no profile. To select the second account from a [Live
 
 ## Run two accounts on one host
 
-Use different project names to isolate the default named volumes. Start with `OCTOGRAM_DATA_DIR` unset in the shell and `.env`, or set a distinct host path per project. Each account uses the same image. These examples assume interactive sign-in.
+For one shared listener, [use managed mode](managed.md#start-with-docker-compose). For separate containers and ports, use different project names to isolate the default named volumes. Start with `OCTOGRAM_DATA_DIR` unset in the shell and `.env`, or set a distinct host path per project. Each account uses the same image. These examples assume interactive sign-in.
 
 ```bash
 docker compose -p personal run --rm octogram setup
@@ -169,6 +171,8 @@ The defaults need no `.env` file. For overrides, copy [.env.example](https://git
 | Setting | Purpose |
 | --- | --- |
 | `OCTOGRAM_IMAGE` | Complete image reference, including the tag or digest. |
+| `OCTOGRAM_MANAGED` | Set to `true` for one worker per registered account on the shared listener. |
+| `OCTOGRAM_DEFAULT_ACCOUNT` | Optional managed name for unqualified `/v1/` requests. |
 | `OCTOGRAM_PORT` | Host loopback port, default 8787. Change this for a second project. |
 | `OCTOGRAM_DATA_DIR` | Optional absolute host path for the entire data mount. Defaults to a project-scoped named volume. |
 | `OCTOGRAM_LISTEN` | Keep `0.0.0.0:8787` inside the container. A different port requires editing the target port in `compose.yaml` too. Binding to container loopback would block host access. |
@@ -183,7 +187,7 @@ For external credential management, start with a fresh volume. Inject all three 
 
 Compose publishes the API only on host loopback. Other containers on its network can still reach the service. Use a [TLS reverse proxy](operations.md#http-boundary) for remote clients. The container runs as UID and GID 10001 with a read-only root filesystem, private temporary storage and no Linux capabilities.
 
-The supplied Compose service uses the unnamed account directory. For [named encrypted accounts](operations.md#named-encrypted-accounts), run OctoGram on a host with FUSE and gocryptfs.
+The Compose service defaults to the unnamed account directory. For [named encrypted accounts](operations.md#named-encrypted-accounts), run OctoGram on a host with FUSE and gocryptfs.
 
 ## Logs, login and chat discovery
 
@@ -271,20 +275,12 @@ To check anonymous pull access without changing saved Docker credentials, run th
 (
     config=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$config"' EXIT
+    docker --config "$config" pull octoleo/octogram:0.4.0
     docker --config "$config" pull ghcr.io/octoleo/octogram:0.4.0
 )
 ```
 
-GitHub defaults new container packages to private visibility. A package administrator can [change package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility). For a private package, you need read access and a [classic personal access token](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) with `read:packages`. Authorize it for organization SSO if required.
-
-```bash
-read -rp 'GitHub username: ' username
-read -rsp 'GitHub package token: ' gh_token
-printf '\n'
-printf '%s' "$gh_token" | docker login ghcr.io --username "$username" --password-stdin
-unset gh_token
-docker compose pull
-```
+Both images are public. If one registry is unavailable, change `OCTOGRAM_IMAGE` to the other registry's versioned tag and keep the same data mount.
 
 ## Build locally from release files
 

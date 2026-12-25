@@ -27,8 +27,8 @@ function step(name) {
   phase = name;
   console.log('LiveTest - ' + name);
 }
-async function eventually(check) {
-  for (let i = 0; i < 60; i++) {
+async function eventually(check, attempts = 60) {
+  for (let i = 0; i < attempts; i++) {
     abort.signal.throwIfAborted();
     if (receiverError) throw Error('receiver');
     if (await check()) return;
@@ -136,7 +136,7 @@ class Account {
     await eventually(()=>{
       assert(manager.exitCode === null);
       return control('status',this.name).status==='ready';
-    });
+    },240);
     const health = await fetch(this.url+'/healthz',{signal:AbortSignal.timeout(5000)});
     assert(health.ok);
     await health.body?.cancel();

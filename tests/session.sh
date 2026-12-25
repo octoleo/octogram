@@ -137,7 +137,16 @@ tar -C "$work" -cf - session | gpg --no-options --homedir "$work/keys" --batch -
     --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --s2k-count 65011712 --symmetric --cipher-algo AES256 \
     --output "$work/link.gpg" 3<"$key"
 reject --session-file "$work/link.gpg" --session-key-file "$key"
+# A killed importer can leave a marked partial extraction. Never discard
+# an operator's unmarked directory even if the name resembles a stage.
+stage="$state/.octogram-import-Ab1234"
+mkdir -p "$stage/session/db"
+printf 'partial' > "$stage/session/db/partial"
+reject --session-file "$archive" --session-key-file "$key"
+[[ -s "$stage/session/db/partial" ]]
+printf 'octogram-session-v1' > "$stage/.owner"
 start --session-file "$archive" --session-key-file "$key"
+[[ ! -e "$stage" ]]
 if "$work/real" --state-dir "$state" setup >"$work/busy" 2>&1; then
     echo 'Setup was allowed to change a running profile' >&2; exit 1
 fi
@@ -147,11 +156,12 @@ stop_service
 start --session-file "$work/absent" --session-key-file "$work/absent"
 "$work/real" --state-dir "$state" token list | jq -e 'length == 1 and .[0].account_id == 7' >/dev/null
 stop_service
+printf 'test-token' >"$state/session/.octogram-bot-token"
 OCTOGRAM_FIXTURE=revoked reject
 reject --session-file "$archive" --session-key-file "$key"
 TELEGRAM_API_ID=12345 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
     OCTOGRAM_DB_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= reject
-[[ ! -e $state/session/db && ! -e $state/session/credentials.json ]]
+[[ ! -e $state/session/db && ! -e $state/session/credentials.json && ! -e $state/session/.octogram-bot-token ]]
 [[ $(<"$state/managed/sibling/state/account") == sibling && $(<"$state/accounts/work/keep") == sibling ]]
 [[ $("$work/real" --state-dir "$state" token list) == '[]' ]]
 TELEGRAM_API_ID=12345 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \

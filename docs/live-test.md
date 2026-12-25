@@ -4,9 +4,10 @@ For normal service deployment use the [single-account setup script](sessions.md)
 The two-account fixture below remains dedicated to integration testing.
 
 Use the compiled OctoGram binary and its bundled TDLib on a Linux worker.
-The test starts two processes on separate `127.0.0.1:0` listeners, checks
-`/healthz`, issues short-lived API tokens through the CLI and makes HTTP
-requests against both ports. A signed webhook receiver runs in the same
+The test imports profiles A and B into the same manager as `alice` and `bob`,
+removes the bootstrap key, and starts a single `127.0.0.1:0` listener.
+It checks `/healthz`, issues short-lived API tokens through the CLI and calls
+both account paths on the shared port. A signed webhook receiver runs in the same
 workspace on a private Unix socket. No public port, external test server
 or CI-specific login is needed.
 
@@ -148,7 +149,7 @@ its key if either user signs out or Telegram revokes authorization.
 
 | Exercise | Evidence required |
 | --- | --- |
-| Authorization | Two different pinned users, independent listeners, ownership checks, narrow grant denials and cross-account denial |
+| Authorization | Two different pinned users, independent workers on one listener, ownership checks, narrow grant denials and cross-account denial |
 | Recovery | B returns 503 for a signed delivery, restarts with the delivery pending, then receives the same body and delivery ID |
 | Delivery | Both an event-only and a full notification plus an account update, HMAC verification, edit and delete notifications |
 | Messages | Both users see existing history, independent reads confirm the channel, supergroup and two-way private message lifecycle, group SSE and a poll vote and closure |

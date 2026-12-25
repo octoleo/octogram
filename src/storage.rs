@@ -171,6 +171,21 @@ impl Storage {
             marked?;
             bail!("Telegram authorization lost. Local account removed. Authenticate again.");
         }
+        // A CLI may outlive the service that received the Telegram logout.
+        // Only the last holder may purge databases, and the marker must still
+        // exist after the non-atomic conversion from shared to exclusive.
+        if self.vault.is_none() && self.root.join(REVOKED).try_exists()? {
+            match self.guard.try_lock() {
+                Ok(()) => {
+                    if self.root.join(REVOKED).try_exists()? {
+                        clean_known(&self.root)?;
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+            return Ok(());
+        }
         // Keep the logout record through a failed or interrupted sign-in.
         // Only an explicit login with a verified account can retire it.
         let signed_out = self.revoke.dir.join(SIGNED_OUT);
@@ -195,6 +210,7 @@ fn clean_known(base: &Path) -> Result<()> {
     let dir = crate::session::active(base)?;
     for file in [
         "credentials.json",
+        ".octogram-bot-token",
         "webhooks.json",
         "account",
         "access.sqlite3",
@@ -472,6 +488,28 @@ mod tests {
         assert!(open(OpenMode::Interactive).is_err());
         open(OpenMode::Existing)?.finish()?;
         service.finish()
+    }
+
+    #[test]
+    fn last_command_finishes_pending_logout_after_service_drains() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let open = || Storage::open(root.into(), None, OpenMode::Existing);
+        let service = open()?;
+        let fast_cli = open()?;
+        let slow_cli = open()?;
+        fs::write(root.join(".octogram-bot-token"), "test")?;
+        service.revoke.record();
+        fast_cli.finish()?;
+        assert!(root.join(".octogram-bot-token").is_file());
+        assert!(service.finish().is_err());
+        assert!(root.join(REVOKED).is_file());
+        assert!(root.join(".octogram-bot-token").is_file());
+        slow_cli.finish()?;
+        assert!(!root.join(".octogram-bot-token").try_exists()?);
+        assert!(!root.join(REVOKED).try_exists()?);
+        assert!(root.join(SIGNED_OUT).is_file());
+        Ok(())
     }
 
     #[test]

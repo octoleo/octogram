@@ -40,13 +40,14 @@ impl App {
         oidc_only: bool,
         root: PathBuf,
     ) -> anyhow::Result<Arc<Self>> {
+        let bot = crate::bot::Bot::configured(&root)?;
         Ok(Self::build(
             td,
             store,
             oidc,
             oidc_only,
             root,
-            crate::bot::Bot::configured()?,
+            bot,
             limits::trusted_proxy()?,
         ))
     }

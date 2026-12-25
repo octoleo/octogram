@@ -2,7 +2,7 @@
 
 Give a PHP script or JavaScript service read-only access to one Telegram feed, or authorize an application to publish to specific chats. OctoGram runs a Telegram **user account** through [TDLib](https://core.telegram.org/tdlib) and exposes a Rust/Axum REST API. No bot token is required for the user account. A separate, optional bot can publish callback keyboards. This is an independent client that uses the Telegram API.
 
-[Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [Portable sessions](docs/sessions.md) · [Arch and AppImage](docs/linux.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [Webhooks](docs/webhooks.md) · [Publishing](docs/publishing.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
+[Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [Multiple accounts](docs/managed.md) · [Portable sessions](docs/sessions.md) · [Arch and AppImage](docs/linux.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [Webhooks](docs/webhooks.md) · [Publishing](docs/publishing.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
 
 ## 1. Install
 
@@ -26,11 +26,11 @@ For the archive, verify the matching manifest, extract into its own directory, a
 
 **Arch Linux and AppImage, x86_64.** The [Linux download guide](docs/linux.md) includes the native `pacman` package, rebuildable `PKGBUILD` and portable command-line AppImage. All include TDLib.
 
-**Docker and Compose, Linux amd64.** The [Docker guide](docs/docker.md) covers sign-in, configuration, persistent storage and upgrades. The [Compose file](https://github.com/octoleo/octogram/blob/v0.4.0/compose.yaml) pins `ghcr.io/octoleo/octogram:0.4.0`. Use `:latest` to follow stable releases. The image includes TDLib. You can also [load it from GitHub Releases](docs/docker.md#load-the-github-release-archive).
+**Docker and Compose, Linux amd64.** The [Docker guide](docs/docker.md) covers sign-in, configuration, persistent storage and upgrades. The [Compose file](https://github.com/octoleo/octogram/blob/v0.4.0/compose.yaml) pins `ghcr.io/octoleo/octogram:0.4.0`. Use the same image on [Docker Hub](https://hub.docker.com/r/octoleo/octogram) as `octoleo/octogram:0.4.0`. Both registries also publish `:v0.4.0` and `:latest`. The image includes TDLib. You can also [load it from GitHub Releases](docs/docker.md#load-the-github-release-archive).
 
 ```bash
-docker pull ghcr.io/octoleo/octogram:0.4.0
-docker run --rm ghcr.io/octoleo/octogram:0.4.0 doctor
+docker pull octoleo/octogram:0.4.0
+docker run --rm octoleo/octogram:0.4.0 doctor
 ```
 
 **Cargo or a checkout.** Install [TDLib](docs/tdlib.md) separately, then run `cargo install octogram --version 0.4.0 --locked` from [crates.io](https://crates.io/crates/octogram/0.4.0) or `cargo install --git https://github.com/octoleo/octogram --tag v0.4.0 --locked` from this GitHub release. For an existing checkout use `cargo install --path . --locked`.
@@ -91,9 +91,24 @@ Run `octogram token list` to see grant IDs and `octogram token revoke 1` to revo
 
 **Use an identity provider.** Follow the [OIDC setup](docs/oidc.md) to use signed OAuth access tokens, CLI device login and per-subject chat grants. Set `OCTOGRAM_OIDC_ONLY=true` on the service to reject all local tokens. Both modes require explicit permissions. Local tokens work without configuring a provider.
 
+## Serve multiple accounts
+
+Use one listener with a separate TDLib worker for each Telegram user. You can
+register or restart one account while the others keep serving requests.
+
+```bash
+octogram account add work
+octogram account add personal
+octogram serve --managed
+```
+
+Use `octogram --managed-account work token create` with your grant options
+and call `/v1/accounts/work/chats`. See [managed accounts](docs/managed.md)
+for session import, Docker, systemd, default routing and recovery. For
+independent listeners with gocryptfs, see [encrypted profiles](docs/operations.md#named-encrypted-accounts).
+
 ## Choose the integration
 
-- **Run multiple accounts.** Give each [named profile](docs/operations.md#named-encrypted-accounts) its own encrypted storage, process and listening port. Each API grant belongs to one verified Telegram user.
 - **Read only.** Use `--chat` once or repeat it. Grant `messages:read` for history and individual posts. Add `media:read` only when the consumer needs the files.
 - **Account-wide access.** Explicit `--all-chats` includes future cloud chats. Permissions still apply independently. `--all-scopes` includes destructive REST operations. The TDLib bridge requires a separate explicit grant. See the [grant examples and limits](docs/permissions.md).
 - **Build a client.** Discover available TDLib methods with `octogram capabilities`, then use the [account-wide bridge](docs/bridge.md) and [account update subscriptions](docs/webhooks.md#account-wide-subscriptions).
@@ -128,7 +143,7 @@ bash tests/arch-registry.sh
 bash tests/github.sh
 ```
 
-The CLI test uses a local TDLib fixture. The [native smoke test](docs/tdlib.md) opens the real JSON library without Telegram credentials. See [release instructions](docs/releases.md) for GitHub, VDM packages, GHCR and crates.io.
+The CLI test uses a local TDLib fixture. The [native smoke test](docs/tdlib.md) opens the real JSON library without Telegram credentials. See [release instructions](docs/releases.md) for GitHub, VDM packages, GHCR, Docker Hub and crates.io.
 
 [Workspace tests](docs/live-test.md) accept an extracted OctoGram binary. Run the CLI and HTTP checks locally or in CI. LiveTest adds two real Telegram users and a signed webhook receiver on the same worker.
 

@@ -4,7 +4,7 @@ use super::{
     gateway::{self, Gateway},
     names, registry, Profile, Registration,
 };
-use crate::{config, storage};
+use crate::storage;
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::BTreeMap, env, fs::File, net::SocketAddr, os::fd::OwnedFd,
@@ -36,7 +36,9 @@ impl Task {
 fn spawn(profile: &Profile, record: &Registration, oidc_only: bool) -> Result<(Child, UnixStream)> {
     let (local, remote) = UnixStream::pair()?;
     let mut cmd = Command::new(env::current_exe()?);
-    cmd.env_clear()
+    // Ctrl+C must reach the manager first, so each worker can close TDLib.
+    cmd.process_group(0)
+        .env_clear()
         .stdin(Stdio::from(OwnedFd::from(remote)))
         .stdout(Stdio::null())
         .kill_on_drop(true)
@@ -63,9 +65,6 @@ fn spawn(profile: &Profile, record: &Registration, oidc_only: bool) -> Result<(C
         cmd.arg("--oidc-only");
     }
     cmd.args(["--", &profile.name, &record.generation]);
-    if let Some(token) = config::read_private(&profile.dir.join("bot.token"))? {
-        cmd.env("OCTOGRAM_BOT_TOKEN", token.trim_end());
-    }
     Ok((cmd.spawn()?, local))
 }
 
@@ -91,11 +90,12 @@ async fn connected(
     gateway: &Gateway,
     child: &mut Child,
     socket: UnixStream,
+    driver: &mut Option<tokio_util::task::AbortOnDropHandle<Result<(), hyper::Error>>>,
 ) -> Result<()> {
     let (tx, conn) = gateway::connect(socket).await?;
     // Abort the local connection on cancellation too, even if SSE streams
     // have retained sender handles.
-    let _connection = tokio_util::task::AbortOnDropHandle::new(conn);
+    *driver = Some(tokio_util::task::AbortOnDropHandle::new(conn));
     timeout(Duration::from_secs(150), gateway::probe(&tx)).await??;
     ensure!(
         profile.registration()?.as_ref() == Some(record),
@@ -130,17 +130,18 @@ async fn supervise(
         let start = Instant::now();
         if let Ok((mut child, socket)) = spawn(&profile, &record, oidc_only) {
             let _ = profile.runtime(&record, "starting", child.id());
+            // Keep the HTTP/2 driver alive during the worker's graceful drain.
+            let mut driver = None;
             let stopping = tokio::select! {
                 biased;
                 _ = &mut stop => true,
-                _ = connected(&profile,&record,&gateway,&mut child,socket) => false
+                _ = connected(&profile,&record,&gateway,&mut child,socket,&mut driver) => false
             };
-            if stopping {
-                gateway.remove(&profile.name);
-            } else {
+            if !stopping {
                 gateway.route(&profile.name, None);
             }
             shutdown(&mut child).await;
+            drop(driver);
             if stopping {
                 break;
             }
@@ -159,28 +160,33 @@ async fn supervise(
         }
         delay = (delay * 2).min(60);
     }
-    gateway.remove(&profile.name);
     let _ = profile.runtime(&record, "stopped", None);
 }
 
-fn reconcile(
+async fn reconcile(
     dir: &Path,
     gateway: &Gateway,
     tasks: &mut BTreeMap<String, Task>,
     oidc_only: bool,
 ) -> Result<()> {
-    let mut wanted = BTreeMap::new();
-    let mut invalid = 0;
-    for name in names(dir)? {
-        let result = Profile::open(dir, &name, false).and_then(|p| Ok((p.registration()?, p)));
-        match result {
-            Ok((Some(record), profile)) => {
-                wanted.insert(name, (profile, record));
+    let directory = dir.to_owned();
+    let (wanted, invalid) = tokio::task::spawn_blocking(move || {
+        let dir = &directory;
+        let mut wanted = BTreeMap::new();
+        let mut invalid = 0;
+        for name in names(dir)? {
+            let result = Profile::open(dir, &name, false).and_then(|p| Ok((p.registration()?, p)));
+            match result {
+                Ok((Some(record), profile)) => {
+                    wanted.insert(name, (profile, record));
+                }
+                Ok((None, _)) => {}
+                Err(_) => invalid += 1,
             }
-            Ok((None, _)) => {}
-            Err(_) => invalid += 1,
         }
-    }
+        Ok::<_, anyhow::Error>((wanted, invalid))
+    })
+    .await??;
     gateway.expect_accounts(wanted.len() + invalid);
     tasks.retain(|name, task| {
         if task.handle.is_finished() {
@@ -191,7 +197,11 @@ fn reconcile(
             .get(name)
             .is_some_and(|(_, r)| *r == task.registration)
         {
-            gateway.remove(name);
+            if wanted.contains_key(name) {
+                gateway.route(name, None);
+            } else {
+                gateway.remove(name);
+            }
             task.stop();
         }
         true
@@ -234,9 +244,10 @@ pub async fn run(
     let listener = TcpListener::bind(listen).await?;
     let mut term = signal(SignalKind::terminate())?;
     let mut tasks = BTreeMap::new();
-    reconcile(&dir, &gateway, &mut tasks, oidc_only)?;
+    reconcile(&dir, &gateway, &mut tasks, oidc_only).await?;
     eprintln!("OctoGram listening on {}", listener.local_addr()?);
     let mut changes = interval(Duration::from_millis(500));
+    changes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -248,7 +259,7 @@ pub async fn run(
         result = async {
             loop {
                 changes.tick().await;
-                if let Err(error) = reconcile(&dir,&gateway,&mut tasks,oidc_only) {
+                if let Err(error) = reconcile(&dir,&gateway,&mut tasks,oidc_only).await {
                     break Err(error);
                 }
             }

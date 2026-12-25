@@ -99,10 +99,15 @@ impl Profile {
             "Use 1-64 ASCII letters, digits, _ or - for the account name"
         );
         let path = dir.join(name);
-        ensure!(create || path.try_exists()?, "Unknown managed account");
+        let dir = if create {
+            config::private_dir(Some(path))?
+        } else {
+            config::check_private_dir(&path).context("Unknown or unsafe managed account")?;
+            path
+        };
         Ok(Self {
             name: name.into(),
-            dir: config::private_dir(Some(path))?,
+            dir,
         })
     }
 
@@ -135,6 +140,16 @@ impl Profile {
         config::read_private(&self.dir.join("enabled.json"))?
             .map(|s| serde_json::from_str(&s).context("Invalid managed account registration"))
             .transpose()
+    }
+
+    pub fn verify_identity(&self) -> Result<()> {
+        if let Some(record) = self.registration()? {
+            ensure!(
+                config::account_id(&session::active(&self.state()?)?)? == record.account_id,
+                "Managed account identity mismatch"
+            );
+        }
+        Ok(())
     }
 
     pub fn enabled(&self) -> Result<bool> {

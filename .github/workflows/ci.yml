@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       publish:
-        description: Publish or resume GitHub, VDM packages, GHCR and crates.io from main
+        description: Publish or resume GitHub, VDM packages, GHCR, Docker Hub and crates.io from main
         type: boolean
         default: false
       crates_io:
@@ -65,6 +65,7 @@ jobs:
           bash tests/apt.sh
           bash tests/arch-registry.sh
           bash tests/github.sh
+          bash scripts/test-publish-container.sh
           php -l examples/feed.php
           node --check examples/feed.mjs
           cargo package --locked --no-verify
@@ -247,7 +248,7 @@ jobs:
               skip "Cargo.toml is still at $version. Merge a version bump to publish, or use Run workflow to resume."
             fi
           fi
-          echo "Publishing OctoGram $version to GitHub, VDM packages, GHCR and crates.io." >> "$GITHUB_STEP_SUMMARY"
+          echo "Publishing OctoGram $version to GitHub, VDM packages, GHCR, Docker Hub and crates.io." >> "$GITHUB_STEP_SUMMARY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   workspace:
@@ -451,8 +452,12 @@ jobs:
         run: bash scripts/publish-github.sh
 
   publish_container:
-    name: Publish and verify all Docker tags on GHCR
+    name: Publish and verify Docker tags on ${{ matrix.registry }}
     needs: [release_plan, publish_vdm, release]
+    strategy:
+      fail-fast: false
+      matrix:
+        registry: [ghcr.io, docker.io]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -468,6 +473,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.release_plan.outputs.version }}
           EXPECTED: ${{ needs.publish_vdm.outputs.container }}
+          REGISTRY: ${{ matrix.registry }}
+          DOCKERHUB_USERNAME: ${{ matrix.registry == 'docker.io' && secrets.DOCKERHUB_USERNAME || '' }}
+          DOCKERHUB_TOKEN: ${{ matrix.registry == 'docker.io' && secrets.DOCKERHUB_TOKEN || '' }}
         run: bash scripts/publish-container.sh
 
   crates_io:
