@@ -1,5 +1,4 @@
-//! Each profile has its own retry loop. Only the local CLI can change the
-//! desired state. The manager never opens a TDLib database or reads tokens.
+//! Each profile has its own retry loop. The manager never opens a TDLib database.
 use super::{
     gateway::{self, Gateway},
     names, registry, Profile, Registration,
@@ -170,11 +169,15 @@ async fn reconcile(
     oidc_only: bool,
 ) -> Result<()> {
     let directory = dir.to_owned();
+    let applications = gateway.applications.is_some();
     let (wanted, invalid) = tokio::task::spawn_blocking(move || {
         let dir = &directory;
         let mut wanted = BTreeMap::new();
         let mut invalid = 0;
         for name in names(dir)? {
+            if !applications && crate::applications::is_device(&dir.join(&name)) {
+                continue;
+            }
             let result = Profile::open(dir, &name, false).and_then(|p| Ok((p.registration()?, p)));
             match result {
                 Ok((Some(record), profile)) => {
@@ -239,9 +242,12 @@ pub async fn run(
     _guard
         .try_lock()
         .context("A manager is already using this state directory")?;
-    let gateway = Gateway::new(default)?;
+    let service = crate::applications::Service::configured(base, oidc_only)?;
+    let gateway = Gateway::new(default, service.clone())?;
     let app = gateway.router()?;
     let listener = TcpListener::bind(listen).await?;
+    let _maintenance =
+        service.map(|s| tokio_util::task::AbortOnDropHandle::new(tokio::spawn(s.maintenance())));
     let mut term = signal(SignalKind::terminate())?;
     let mut tasks = BTreeMap::new();
     reconcile(&dir, &gateway, &mut tasks, oidc_only).await?;

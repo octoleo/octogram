@@ -162,13 +162,14 @@ pub(super) fn trusted_proxy() -> anyhow::Result<Option<IpAddr>> {
 
 pub(super) async fn admit(
     State(guard): State<Arc<Guard>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Result<Response, Error> {
     if req.uri().path() == "/healthz" {
         return Ok(next.run(req).await);
     }
     let ip = guard.client_ip(&req);
+    req.extensions_mut().insert(ip);
     let _permit = guard.requests.try_acquire().map_err(|_| Error::Busy)?;
     if !guard
         .rates

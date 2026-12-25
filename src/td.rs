@@ -1,5 +1,8 @@
 //! One TDLib client per process. Only the receiver thread calls td_receive.
 //! No Telegram credentials or raw protocol errors are written to the log.
+mod pairing;
+pub use pairing::{logout, pair};
+
 use anyhow::{bail, ensure, Context, Result};
 use libloading::Library;
 use serde_json::{json, Value};
@@ -148,13 +151,17 @@ impl Native {
             }
         }
         drop(slot);
-        dispatch.auth.send_replace(CLOSED.to_owned());
+        dispatch.auth.send_replace(json!({"@type":CLOSED}));
     }
 }
 
 struct Dispatch {
     logout: OnceLock<Arc<crate::storage::Revocation>>,
-    auth: watch::Sender<String>,
+    // A watch receiver can miss LoggingOut when Closed follows immediately.
+    logged_out: AtomicBool,
+    // Keep the latest state, including replacement QR links. A state can
+    // arrive before the reply to the request that triggered it.
+    auth: watch::Sender<Value>,
     updates: broadcast::Sender<Value>,
     closing: AtomicBool,
     next: AtomicU64,
@@ -165,7 +172,8 @@ impl Dispatch {
     fn new() -> Self {
         Self {
             logout: OnceLock::new(),
-            auth: watch::channel(String::new()).0,
+            logged_out: AtomicBool::new(false),
+            auth: watch::channel(Value::Null).0,
             updates: broadcast::channel(256).0,
             closing: AtomicBool::new(false),
             next: AtomicU64::new(1),
@@ -213,6 +221,7 @@ impl Dispatch {
                 .unwrap_or_default();
             closed = state == CLOSED;
             if state == "authorizationStateLoggingOut" {
+                self.logged_out.store(true, Ordering::Release);
                 self.closing.store(true, Ordering::Release);
                 if let Some(logout) = self.logout.get() {
                     logout.record();
@@ -227,7 +236,7 @@ impl Dispatch {
             }
             // Publish Closed only after releasing the global receive slot.
             if !closed {
-                self.auth.send_replace(state.to_owned());
+                self.auth.send_replace(event["authorization_state"].clone());
             }
         }
         let _ = self.updates.send(event);
@@ -260,7 +269,7 @@ pub async fn doctor() -> Result<String> {
     let reply = td.call(json!({"@type":"getOption","name":"version"})).await;
     td.close().await;
     ensure!(
-        td.dispatch.auth.borrow().as_str() == CLOSED,
+        td.dispatch.auth.borrow()["@type"] == CLOSED,
         "TDLib did not shut down cleanly"
     );
     let reply = reply?;
@@ -307,7 +316,7 @@ impl Td {
 
     async fn login(
         &self,
-        mut states: watch::Receiver<String>,
+        mut states: watch::Receiver<Value>,
         parameters: Value,
         interactive: bool,
     ) -> Result<()> {
@@ -320,7 +329,8 @@ impl Td {
                 .await
                 .context("Telegram authorization timed out")??;
             let state = states.borrow_and_update().clone();
-            let request = match state.as_str() {
+            let state = state["@type"].as_str().unwrap_or_default();
+            let request = match state {
                 READY => return Ok(()),
                 "authorizationStateWaitTdlibParameters" => parameters
                     .take()
@@ -331,7 +341,7 @@ impl Td {
                 _ if !interactive => {
                     bail!("Telegram login required. Run the interactive login command first")
                 }
-                _ => prompt(&state).await?,
+                _ => prompt(state).await?,
             };
             let reply = self.call(request).await?;
             if reply["@type"] != "ok" {
@@ -363,7 +373,18 @@ impl Td {
 
     pub fn is_ready(&self) -> bool {
         !self.dispatch.closing.load(Ordering::Acquire)
-            && self.dispatch.auth.borrow().as_str() == READY
+            && self.dispatch.auth.borrow()["@type"] == READY
+    }
+
+    pub async fn verified_user(&self) -> Result<i64> {
+        let me = crate::error::call(self, json!({"@type":"getMe"}))
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not verify Telegram account"))?;
+        ensure!(
+            me["type"]["@type"] == "userTypeRegular",
+            "A regular Telegram user account is required"
+        );
+        me["id"].as_i64().context("Missing Telegram user ID")
     }
 
     pub async fn confirm_session(&self) -> Result<()> {
@@ -401,9 +422,12 @@ impl Td {
     pub async fn close(&self) {
         let mut states = self.dispatch.auth.subscribe();
         self.begin_close();
-        if timeout(Duration::from_secs(30), states.wait_for(|s| s == CLOSED))
-            .await
-            .is_err()
+        if timeout(
+            Duration::from_secs(30),
+            states.wait_for(|s| s["@type"] == CLOSED),
+        )
+        .await
+        .is_err()
         {
             eprintln!("Timed out waiting for TDLib to close the session database");
         }
@@ -466,36 +490,51 @@ fn parameters(dir: &Path, credentials: crate::config::Credentials) -> Result<Val
     }))
 }
 
-async fn prompt(state: &str) -> Result<Value> {
-    let label = match state {
-        "authorizationStateWaitPhoneNumber" => "Phone number including country code (hidden): ",
-        "authorizationStateWaitCode" => "Telegram login code (hidden): ",
-        "authorizationStateWaitPassword" => "Telegram two-step verification password (hidden): ",
-        "authorizationStateWaitEmailAddress" => "Telegram email address (hidden): ",
-        "authorizationStateWaitEmailCode" => "Email verification code (hidden): ",
+fn login_field(state: &str) -> Result<(&'static str, &'static str)> {
+    Ok(match state {
+        "authorizationStateWaitPhoneNumber" => {
+            ("phone", "Phone number including country code (hidden): ")
+        }
+        "authorizationStateWaitCode" => ("code", "Telegram login code (hidden): "),
+        "authorizationStateWaitPassword" => (
+            "password",
+            "Telegram two-step verification password (hidden): ",
+        ),
+        "authorizationStateWaitEmailAddress" => {
+            ("email_address", "Telegram email address (hidden): ")
+        }
+        "authorizationStateWaitEmailCode" => ("email_code", "Email verification code (hidden): "),
         "authorizationStateWaitRegistration" => bail!("An existing Telegram account is required"),
         "authorizationStateWaitPremiumPurchase" => {
             bail!("Telegram requires an in-app purchase for this login")
         }
         _ => bail!("This Telegram authorization method is unsupported"),
-    };
+    })
+}
+
+async fn prompt(state: &str) -> Result<Value> {
+    let (field, label) = login_field(state)?;
     let input = tokio::task::spawn_blocking(move || rpassword::prompt_password(label)).await??;
+    login_request(field, input)
+}
+
+fn login_request(field: &str, input: String) -> Result<Value> {
     ensure!(!input.is_empty(), "login cancelled");
-    Ok(match state {
-        "authorizationStateWaitPhoneNumber" => {
+    Ok(match field {
+        "phone" => {
             json!({"@type":"setAuthenticationPhoneNumber","phone_number":input,"settings":null})
         }
-        "authorizationStateWaitCode" => json!({"@type":"checkAuthenticationCode","code":input}),
-        "authorizationStateWaitPassword" => {
+        "code" => json!({"@type":"checkAuthenticationCode","code":input}),
+        "password" => {
             json!({"@type":"checkAuthenticationPassword","password":input})
         }
-        "authorizationStateWaitEmailAddress" => {
+        "email_address" => {
             json!({"@type":"setAuthenticationEmailAddress","email_address":input})
         }
-        "authorizationStateWaitEmailCode" => {
+        "email_code" => {
             json!({"@type":"checkAuthenticationEmailCode","code":{"@type":"emailAddressAuthenticationCode","code":input}})
         }
-        _ => unreachable!(),
+        _ => bail!("Unexpected login field"),
     })
 }
 
@@ -547,9 +586,10 @@ mod tests {
         pending.pop();
         assert!(d.register().is_ok());
         d.route(json!({"@type":"updateAuthorizationState","authorization_state":{"@type":READY}}));
-        assert_eq!(d.auth.borrow().as_str(), READY);
+        assert_eq!(d.auth.borrow()["@type"], READY);
+        assert!(!d.logged_out.load(Ordering::Acquire));
         d.route(json!({"@type":"updateAuthorizationState","authorization_state":{"@type":"authorizationStateLoggingOut"}}));
-        assert_ne!(d.auth.borrow().as_str(), READY);
+        assert_ne!(d.auth.borrow()["@type"], READY);
         assert!(d.register().is_err());
         assert!(d.pending.lock().unwrap().is_empty());
         assert!(matches!(
@@ -559,5 +599,6 @@ mod tests {
         assert!(d.route(
             json!({"@type":"updateAuthorizationState","authorization_state":{"@type":CLOSED}})
         ));
+        assert!(d.logged_out.load(Ordering::Acquire));
     }
 }
