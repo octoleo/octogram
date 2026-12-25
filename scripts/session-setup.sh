@@ -3,6 +3,8 @@
 set +x
 set -euo pipefail
 umask 077
+# Personal tar defaults such as exclusions must not silently omit a database.
+unset TAR_OPTIONS
 if [[ $# != 2 || ! -t 0 ]]; then
     echo 'Usage from a terminal: octogram-session-setup BINARY NEW_PRIVATE_DIRECTORY' >&2
     exit 2

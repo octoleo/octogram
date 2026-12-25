@@ -143,17 +143,32 @@ pub fn router(app: Arc<App>) -> Router {
             "/chats/{id}/messages/{mid}/thumbnail",
             media_route(media::MediaKind::Thumbnail),
         );
-    Router::new()
+    let proxy = app.trusted_proxy;
+    let router = Router::new()
         .nest("/v1", api)
         .route("/healthz", get(health))
         .fallback(|| async { Error::NotFound })
         .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(app);
+    if crate::managed::worker_name().is_some() {
+        // The shared listener already applied limits to the actual client IP.
+        router
+    } else {
+        boundary(router, proxy)
+    }
+}
+
+pub fn gateway(router: Router) -> anyhow::Result<Router> {
+    Ok(boundary(router, limits::trusted_proxy()?))
+}
+
+fn boundary(router: Router, proxy: Option<IpAddr>) -> Router {
+    router
         .layer(middleware::from_fn_with_state(
-            Arc::new(limits::Guard::new(app.trusted_proxy)),
+            Arc::new(limits::Guard::new(proxy)),
             limits::admit,
         ))
         .layer(middleware::from_fn(response_headers))
-        .with_state(app)
 }
 
 async fn authorize(State(app): Service, mut req: Request, next: Next) -> Result<Response, Error> {

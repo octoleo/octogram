@@ -26,6 +26,7 @@ cleanup() {
 trap cleanup EXIT
 export work
 unset TELEGRAM_API_ID TELEGRAM_API_HASH OCTOGRAM_DB_KEY OCTOGRAM_ACCOUNT OCTOGRAM_STATE_DIR
+unset OCTOGRAM_MANAGED OCTOGRAM_DEFAULT_ACCOUNT TAR_OPTIONS
 unset OCTOGRAM_SESSION_FILE OCTOGRAM_SESSION_URL OCTOGRAM_SESSION_KEY_FILE OCTOGRAM_SESSION_PROFILE
 unset OCTOGRAM_LISTEN OCTOGRAM_OIDC_ISSUER OCTOGRAM_OIDC_AUDIENCE
 ln -s "$(realpath "${1:-${CARGO_TARGET_DIR:-target}/debug/octogram}")" "$work/real"
@@ -42,7 +43,7 @@ export TELEGRAM_API_ID=12345 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
 printf 'session-data' >"$2/db/fixture"
 SH
 chmod 700 "$work/setup"
-script -qec 'bash scripts/session-setup.sh "$work/setup" "$work/input"' /dev/null </dev/null >/dev/null
+TAR_OPTIONS='--exclude=db' script -qec 'bash scripts/session-setup.sh "$work/setup" "$work/input"' /dev/null </dev/null >/dev/null
 key=$work/input/session.key
 archive=$work/input/session.tar.gpg
 [[ $(stat -c %a "$work/input") == 700 && $(stat -c %a "$key") == 600 && $(stat -c %a "$archive") == 600 ]]
@@ -99,6 +100,8 @@ if [[ $encrypted == true ]]; then
     stop_service
     OCTOGRAM_FIXTURE=revoked reject
     [[ ! -d $profile/encrypted && -z $(ls -A "$OCTOGRAM_KEY_DIR") ]]
+    reject
+    [[ ! -e $profile/encrypted && -z $(ls -A "$OCTOGRAM_KEY_DIR") ]]
     reject --session-file "$archive" --session-key-file "$key"
     [[ ! -e $profile/encrypted && -z $(ls -A "$OCTOGRAM_KEY_DIR") ]]
     echo 'Verified named session import, CLI grants, encrypted remount and revocation.'
@@ -111,6 +114,9 @@ echo existing > "$state/credentials.json"
 reject --session-file "$archive" --session-key-file "$key"
 [[ $(<"$state/credentials.json") == existing && ! -e $state/session ]]
 state=$work/local
+mkdir -p "$state/managed/sibling/state" "$state/accounts/work"
+printf 'sibling' >"$state/managed/sibling/state/account"
+printf 'sibling' >"$state/accounts/work/keep"
 chmod 0644 "$key"
 reject --session-file "$archive" --session-key-file "$key"
 chmod 0600 "$key"
@@ -132,13 +138,27 @@ tar -C "$work" -cf - session | gpg --no-options --homedir "$work/keys" --batch -
     --output "$work/link.gpg" 3<"$key"
 reject --session-file "$work/link.gpg" --session-key-file "$key"
 start --session-file "$archive" --session-key-file "$key"
+if "$work/real" --state-dir "$state" setup >"$work/busy" 2>&1; then
+    echo 'Setup was allowed to change a running profile' >&2; exit 1
+fi
+grep -q 'Stop this account' "$work/busy"
 "$work/real" --state-dir "$state" token create --name local --chat -42 --scope messages:read --expires 1h >/dev/null
 stop_service
-start
+start --session-file "$work/absent" --session-key-file "$work/absent"
 "$work/real" --state-dir "$state" token list | jq -e 'length == 1 and .[0].account_id == 7' >/dev/null
 stop_service
 OCTOGRAM_FIXTURE=revoked reject
 reject --session-file "$archive" --session-key-file "$key"
+TELEGRAM_API_ID=12345 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
+    OCTOGRAM_DB_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= reject
+[[ ! -e $state/session/db && ! -e $state/session/credentials.json ]]
+[[ $(<"$state/managed/sibling/state/account") == sibling && $(<"$state/accounts/work/keep") == sibling ]]
+[[ $("$work/real" --state-dir "$state" token list) == '[]' ]]
+TELEGRAM_API_ID=12345 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
+    "$work/real" --state-dir "$state" setup >/dev/null
+[[ ! -e $state/.octogram-signed-out ]]
+start
+stop_service
 
 # The service must start even after the download URL expires and both inputs disappear.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Test CA' \

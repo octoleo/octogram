@@ -18,8 +18,18 @@ mkdir "$work/gnupg" "$work/home" "$work/state"
 gpg --no-options --homedir "$work/gnupg" --batch --pinentry-mode loopback \
     --no-autostart --no-symkey-cache \
     --passphrase-fd 3 --quiet --output "$work/fixture.tar" --decrypt -- "$2" 3<<<"$key"
-unset key
-tar --no-same-owner --no-same-permissions -C "$work/state" -xf "$work/fixture.tar" targets.json a b
+# Keep test targets outside the accounts. Exercise the public importer for both
+# profiles, then remove all bootstrap inputs before the supervisor starts.
+tar --extract --to-stdout --file="$work/fixture.tar" -- targets.json >"$work/state/targets.json"
 rm -- "$work/fixture.tar"
+printf '%s\n' "$key" > "$work/key"
+unset key
+for role in a b; do
+    name=alice
+    if [[ $role == b ]]; then name=bob; fi
+    env -i HOME="$work/home" PATH="$PATH" "$exe" --state-dir "$work/state" account add "$name" \
+        --session-file "$2" --session-key-file "$work/key" --session-profile "$role" >/dev/null
+done
+rm -- "$work/key"
 env -i HOME="$work/home" PATH="$PATH" timeout --kill-after=60s 15m \
     node "$suite/live.mjs" "$exe" "$work/state"

@@ -1,4 +1,4 @@
-//! OctoGram serves exactly one signed-in Telegram user per process.
+//! One TDLib process per signed-in user, with an optional shared HTTP listener.
 mod access;
 mod api;
 mod auth;
@@ -8,6 +8,7 @@ mod catalog;
 mod config;
 mod error;
 mod events;
+mod managed;
 mod media;
 mod oidc;
 mod read;
@@ -43,6 +44,9 @@ struct Cli {
     /// Select an isolated encrypted account, using a short local name.
     #[arg(long, env = "OCTOGRAM_ACCOUNT", global = true)]
     account: Option<String>,
+    /// Run a local CLI operation on one registered account.
+    #[arg(long, global = true, conflicts_with = "account")]
+    managed_account: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -82,6 +86,19 @@ enum Command {
         #[arg(long, default_value = "messages:read")]
         scope: String,
     },
+    /// Register and supervise accounts on a shared listener.
+    Account {
+        #[command(subcommand)]
+        command: managed::Command,
+    },
+    // Workers have only a private full-duplex channel inherited from the manager.
+    #[command(hide = true)]
+    Worker {
+        name: String,
+        generation: String,
+        #[arg(long)]
+        oidc_only: bool,
+    },
     /// Run the HTTP service. Put a TLS reverse proxy in front of remote access.
     Serve {
         #[arg(long, env = "OCTOGRAM_LISTEN", default_value = "127.0.0.1:8787")]
@@ -89,6 +106,12 @@ enum Command {
         /// Reject locally issued tokens, even if an unexpired grant exists.
         #[arg(long, env = "OCTOGRAM_OIDC_ONLY")]
         oidc_only: bool,
+        /// Serve registered accounts in separate processes on this listener.
+        #[arg(long, env = "OCTOGRAM_MANAGED")]
+        managed: bool,
+        /// Also route /v1/... to this managed account. No implicit default.
+        #[arg(long, env = "OCTOGRAM_DEFAULT_ACCOUNT", requires = "managed")]
+        default_account: Option<String>,
         #[command(flatten)]
         session: session::Import,
     },
@@ -110,13 +133,20 @@ fn main() -> Result<()> {
         "OCTOGRAM_SESSION_URL",
         "OCTOGRAM_SESSION_KEY_FILE",
         "OCTOGRAM_SESSION_PROFILE",
+        "OCTOGRAM_MANAGED",
+        "OCTOGRAM_DEFAULT_ACCOUNT",
     ] {
         if env::var_os(key).is_some_and(|s| s.is_empty()) {
             env::remove_var(key);
         }
     }
     let cli = Cli::parse();
-    let runtime = tokio::runtime::Runtime::new()?;
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if matches!(cli.command, Command::Worker { .. }) {
+        // Avoid creating a full host-sized thread pool per account.
+        builder.worker_threads(2);
+    }
+    let runtime = builder.enable_all().build()?;
     if let Command::Healthcheck { listen } = cli.command {
         return runtime.block_on(healthcheck(listen));
     }
@@ -126,7 +156,54 @@ fn main() -> Result<()> {
     ) {
         return runtime.block_on(execute(cli.command, None));
     }
-    let base = config::private_dir(cli.state_dir)?;
+    let mut base = config::private_dir(cli.state_dir)?;
+    let mut _lease = None;
+    if let Some(name) = cli.managed_account.as_deref() {
+        let profile = managed::Profile::existing(&base, name)?;
+        match cli.command {
+            Command::Token { .. } | Command::Webhook { .. } => {}
+            Command::Setup | Command::Login | Command::Chats { .. } => {
+                _lease = Some(profile.lease()?);
+                ensure!(
+                    !profile.enabled()?,
+                    "Remove this account from service before opening Telegram locally"
+                );
+            }
+            _ => anyhow::bail!("Use --managed-account with a local account operation"),
+        }
+        base = profile.state()?;
+    }
+    match cli.command {
+        Command::Account { command } => {
+            ensure!(
+                cli.account.is_none(),
+                "Use the account name after the subcommand"
+            );
+            return runtime.block_on(managed::manage(&base, command));
+        }
+        Command::Serve {
+            managed: true,
+            listen,
+            oidc_only,
+            default_account,
+            ref session,
+        } => {
+            ensure!(
+                cli.account.is_none() && !session.enabled(),
+                "Use account add to register each session before serving in managed mode"
+            );
+            return runtime.block_on(managed::run(&base, listen, oidc_only, default_account));
+        }
+        Command::Worker {
+            ref name,
+            ref generation,
+            ..
+        } => {
+            ensure!(cli.account.is_none(), "Unexpected profile selector");
+            _lease = Some(managed::prepare_worker(&base, name, generation)?);
+        }
+        _ => {}
+    }
     let mode = match &cli.command {
         Command::Setup | Command::Login => storage::OpenMode::Interactive,
         Command::Serve { session, .. } if session.enabled() => storage::OpenMode::Import,
@@ -181,7 +258,7 @@ async fn execute(command: Command, state: Option<&storage::Storage>) -> Result<(
             )
             .await;
         }
-        Command::Serve { oidc_only, .. }
+        Command::Serve { oidc_only, .. } | Command::Worker { oidc_only, .. }
             if *oidc_only || issuer.is_some() || audience.is_some() =>
         {
             provider = Some(
@@ -206,8 +283,12 @@ async fn execute(command: Command, state: Option<&storage::Storage>) -> Result<(
     if let Command::Webhook { command } = command {
         return webhooks::manage(&root, command);
     }
-    let credentials = config::credentials(&root, matches!(command, Command::Setup))?;
     let interactive = matches!(command, Command::Setup | Command::Login);
+    ensure!(
+        interactive || !state.signed_out()?,
+        "Telegram signed out. Run octogram setup to authorize this profile again."
+    );
+    let credentials = config::credentials(&root, matches!(command, Command::Setup))?;
     let td =
         Arc::new(td::Td::connect(&root, credentials, interactive, state.revoke.clone()).await?);
     let result = tokio::select! {
@@ -241,9 +322,7 @@ async fn run_connected(
             println!("Signed in. Run 'octogram chats' to find chat IDs, then 'octogram serve'.");
         }
         Command::Chats { limit } => list_chats(td.as_ref(), limit).await?,
-        Command::Serve {
-            listen, oidc_only, ..
-        } => {
+        Command::Serve { oidc_only, .. } | Command::Worker { oidc_only, .. } => {
             // TDLib can satisfy getMe from disk. Before opening the listener or
             // draining old jobs, wait for an authenticated server round trip
             // through TDLib. Only its logout update authorizes erasure.
@@ -251,8 +330,15 @@ async fn run_connected(
             let store = access::Store::open(&root)?;
             let app = api::App::configured(td.clone(), store, provider, oidc_only, root.clone())?;
             let hooks = webhooks::Monitor::start(&root, td.clone()).await?;
+            let service = async {
+                if let Command::Serve { listen, .. } = cmd {
+                    serve(td, api::router(app), listen).await
+                } else {
+                    managed::serve_worker(td, api::router(app)).await
+                }
+            };
             tokio::select! {
-                result = serve(td, api::router(app), listen) => result?,
+                result = service => result?,
                 result = hooks.run() => result?,
             }
         }

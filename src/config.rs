@@ -5,8 +5,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::{rngs::OsRng, RngCore};
 use std::{
     env, fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -36,16 +36,25 @@ pub fn private_dir(dir: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 pub(crate) fn read_private(path: &Path) -> Result<Option<String>> {
-    match fs::symlink_metadata(path) {
+    // Check permissions on the exact file read, including during atomic
+    // credential changes. A symlink or FIFO must never be followed.
+    match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
-        Ok(meta) => {
+        Ok(mut file) => {
+            let meta = file.metadata()?;
             ensure!(
                 meta.is_file() && meta.permissions().mode() & 0o077 == 0,
                 "Expected a private file with mode 0600 at {}",
                 path.display()
             );
-            Ok(Some(fs::read_to_string(path)?))
+            let mut contents = String::new();
+            file.read_to_string(&mut contents)?;
+            Ok(Some(contents))
         }
     }
 }
@@ -55,6 +64,7 @@ fn save_new(root: &Path, name: &str, data: &[u8]) -> Result<()> {
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(root.join(name))?;
+    fs::File::open(root)?.sync_all()?;
     Ok(())
 }
 

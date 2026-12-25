@@ -2,7 +2,7 @@
 pkgname=octogram
 pkgver=${OCTOGRAM_VERSION:?Run scripts/package-arch.sh to prepare the release recipe}
 pkgrel=1
-pkgdesc='Scoped HTTP access to a Telegram user account via TDLib'
+pkgdesc='Scoped REST access to Telegram user accounts via TDLib'
 arch=('x86_64')
 url='https://github.com/octoleo/octogram'
 license=('Apache-2.0' 'BSL-1.0')

@@ -1,6 +1,6 @@
 # Arch Linux and AppImage
 
-The [0.3.1 release](https://github.com/octoleo/octogram/releases/tag/v0.3.1)
+The [0.4.0 release](https://github.com/octoleo/octogram/releases/tag/v0.4.0)
 provides x86_64 downloads including TDLib. Ubuntu and Debian users can
 [install directly with APT](apt.md). For the container, see [Docker](docker.md).
 
@@ -47,8 +47,8 @@ also run `makepkg` as an ordinary user in the directory with the verified
 ```bash
 (
     set -euo pipefail
-    base=https://github.com/octoleo/octogram/releases/download/v0.3.1
-    pkg=octogram-0.3.1-1-x86_64.pkg.tar.zst
+    base=https://github.com/octoleo/octogram/releases/download/v0.4.0
+    pkg=octogram-0.4.0-1-x86_64.pkg.tar.zst
     for file in "$pkg" PKGBUILD SHA256SUMS-arch; do
         curl -fsSLO --proto '=https' --proto-redir '=https' "$base/$file"
     done
@@ -73,8 +73,8 @@ coreutils and the OpenSSL CLI.
 ```bash
 (
     set -euo pipefail
-    base=https://github.com/octoleo/octogram/releases/download/v0.3.1
-    image=OctoGram-0.3.1-x86_64.AppImage
+    base=https://github.com/octoleo/octogram/releases/download/v0.4.0
+    image=OctoGram-0.4.0-x86_64.AppImage
     curl -fsSLO --proto '=https' --proto-redir '=https' "$base/$image"
     curl -fsSLO --proto '=https' --proto-redir '=https' "$base/SHA256SUMS-appimage"
     sha256sum "$image" | cmp - SHA256SUMS-appimage
@@ -87,12 +87,12 @@ Run the CLI directly. The service uses the same private Linux state
 directory as the installed binary. Run one process per account.
 
 ```bash
-./OctoGram-0.3.1-x86_64.AppImage setup
-./OctoGram-0.3.1-x86_64.AppImage chats
-./OctoGram-0.3.1-x86_64.AppImage serve
+./OctoGram-0.4.0-x86_64.AppImage setup
+./OctoGram-0.4.0-x86_64.AppImage chats
+./OctoGram-0.4.0-x86_64.AppImage serve
 ```
 
 Without FUSE, insert `--appimage-extract-and-run` before the subcommand,
-for example `./OctoGram-0.3.1-x86_64.AppImage --appimage-extract-and-run doctor`.
+for example `./OctoGram-0.4.0-x86_64.AppImage --appimage-extract-and-run doctor`.
 This runs the AppImage without a mount. Named encrypted profiles still
 require host FUSE and gocryptfs.

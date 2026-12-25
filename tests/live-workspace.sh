@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Drive the real two-process harness with synthetic accounts. The fixture has
+# Drive the real managed harness with synthetic accounts. The fixture has
 # no channel, so preflight must stop after the HTTP permission checks.
 set -euo pipefail
 umask 077
@@ -17,6 +17,7 @@ set -eu
 [[ -z ${OCTOGRAM_LIVE_KEY:-} && $1 == --state-dir ]]
 export OCTOGRAM_TDLIB="$(dirname "$0")/fixture.so"
 case $2 in
+    */state) export OCTOGRAM_FIXTURE=managed ;;
     */a) export OCTOGRAM_FIXTURE=ready ;;
     */b) export OCTOGRAM_FIXTURE=second ;;
     *) exit 1 ;;

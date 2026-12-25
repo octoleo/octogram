@@ -1,8 +1,8 @@
 [package]
 name = "octogram"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
-description = "Scoped REST access to a Telegram user account via TDLib"
+description = "Scoped REST access to Telegram user accounts via TDLib"
 license = "Apache-2.0"
 repository = "https://github.com/octoleo/octogram"
 
@@ -16,6 +16,8 @@ clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 hmac = "0.12"
 humantime = "2"
+hyper = { version = "1", features = ["client", "server", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 libloading = "0.8"
 libc = "0.2"
@@ -28,7 +30,7 @@ serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower = { version = "0.5", features = ["util", "limit"] }
 
 [dev-dependencies]

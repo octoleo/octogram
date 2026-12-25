@@ -18,6 +18,7 @@ project=${project,,}
 export OCTOGRAM_IMAGE="$image" OCTOGRAM_PORT=0
 unset OCTOGRAM_OIDC_ISSUER OCTOGRAM_OIDC_AUDIENCE OCTOGRAM_OIDC_ONLY OCTOGRAM_OIDC_CLIENT_ID
 unset OCTOGRAM_ACCOUNT OCTOGRAM_STATE_DIR OCTOGRAM_LISTEN OCTOGRAM_DATA_DIR
+unset OCTOGRAM_MANAGED OCTOGRAM_DEFAULT_ACCOUNT
 unset OCTOGRAM_TRUSTED_PROXY OCTOGRAM_BOT_TOKEN
 unset OCTOGRAM_SESSION_DIR OCTOGRAM_SESSION_KEY_FILE OCTOGRAM_SESSION_PROFILE
 unset OCTOGRAM_SESSION_FILE OCTOGRAM_SESSION_URL
@@ -60,22 +61,23 @@ fi
 # CI uses a disposable Docker daemon. Pin the public archive bytes to the
 # previous release and restore the candidate's latest tag before publishing.
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-    old=ghcr.io/octoleo/octogram:0.3.0
+    old=ghcr.io/octoleo/octogram:0.3.1
     curl --disable --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 \
-        https://github.com/octoleo/octogram/releases/download/v0.3.0/octogram_0.3.0_linux_amd64.docker.tar.gz \
+        https://github.com/octoleo/octogram/releases/download/v0.3.1/octogram_0.3.1_linux_amd64.docker.tar.gz \
         -o "$work/previous.tar.gz"
-    printf '99b3189ff68e465484cb3078892f8c5a14b88724669f97e5a49086eb756572fd  %s\n' \
+    printf '1a9d3c2dbdf5bc502db2ef96dae862130ed61db9912f9462d4ecaac7205bf6ca  %s\n' \
         "$work/previous.tar.gz" | sha256sum --check
     docker image load --input "$work/previous.tar.gz"
     docker image tag "$image" ghcr.io/octoleo/octogram:latest
-    [[ $("${run[@]}" "$old" --version) == "octogram 0.3.0" ]]
+    [[ $("${run[@]}" "$old" --version) == "octogram 0.3.1" ]]
     "${run[@]}" octogram:slim /usr/bin/octogram doctor
     size=$(docker image inspect --format '{{.Size}}' "$image")
     slim=$(docker image inspect --format '{{.Size}}' octogram:slim)
     previous=$(docker image inspect --format '{{.Size}}' "$old")
     printf 'Docker image sizes (bytes): previous %s, Trixie slim %s, minimal %s\n' \
         "$previous" "$slim" "$size" | tee -a "$GITHUB_STEP_SUMMARY"
-    ((size < slim && size < previous))
+    # Both releases are minimal images. Compare against the same-version slim build.
+    ((size < slim))
     export OCTOGRAM_IMAGE="$old"
 fi
 
@@ -90,9 +92,10 @@ start_service() {
         jq -e '.status == "ready"' >/dev/null
 }
 read_octogram_history() {
+    local path=${1:-/v1}
     printf 'Authorization: Bearer %s\n' "$token" |
         curl --disable --noproxy '*' -sS --max-time 5 --header @- --output "$work/body" \
-            --write-out '%{http_code}' "http://$address/v1/chats/-42/messages"
+            --write-out '%{http_code}' "http://$address$path/chats/-42/messages"
 }
 
 touch "$work/started"
@@ -174,4 +177,24 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     [[ $(read_octogram_history) == 200 ]]
     sudo cmp "$work/db/record" "$OCTOGRAM_DATA_DIR/state/session/db/record"
     echo 'Verified private read-only session import, host data and recreation without import files.'
+
+    # Import the same 0.3.1 fixture into a fresh managed installation. Only
+    # the one-off account command receives the read-only session mount.
+    "${compose[@]}" down
+    export OCTOGRAM_DATA_DIR="$work/mounts/managed"
+    sudo install -d -m 0700 -o 10001 -g 10001 "$OCTOGRAM_DATA_DIR"
+    "${cli[@]}" -v "$work/mounts/disconnected:/run/octogram:ro" octogram account add alice \
+        --session-file /run/octogram/session.tar.gpg --session-key-file /run/octogram/session.key
+    export OCTOGRAM_MANAGED=true
+    start_service
+    "${service[@]}" healthcheck
+    token=$("${service[@]}" --managed-account alice token create --name managed --chat -42 \
+        --scope messages:read --expires 1h)
+    [[ $(read_octogram_history /v1/accounts/alice) == 200 ]]
+    jq -e '.data[0].text == "hello"' "$work/body" >/dev/null
+    [[ $(read_octogram_history) == 404 ]]
+    export OCTOGRAM_DEFAULT_ACCOUNT=alice
+    start_service
+    [[ $(read_octogram_history) == 200 ]]
+    echo 'Verified managed startup, scoped reads and the explicit default after recreation.'
 fi

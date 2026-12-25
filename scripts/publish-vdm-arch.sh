@@ -32,6 +32,22 @@ download() {
     curl --disable "${options[@]}" --location --proto-redir '=https' --retry 2 --output "$2" "$1"
 }
 
+# The public package and detached signature may become visible at different
+# times. Retry only reads, including after a lost or duplicate PUT response.
+await_download() {
+    local delay code
+    for delay in 0 1 2 4 8 15 30 30 30; do
+        if ((delay)); then sleep "$delay"; fi
+        code=$(download "$1" "$2") || code=000
+        case $code in
+            200) return 0 ;;
+            000|404|408|429|5??) continue ;;
+            *) break ;;
+        esac
+    done
+    fail "Could not verify ${1##*/} (HTTP $code). Re-run the failed job to resume."
+}
+
 status=$(download "$feed/repository.key" "$temp/key")
 case $status in
     200) ;;
@@ -69,16 +85,13 @@ if [[ $status == 404 ]]; then
         404|410) unavailable "upload endpoint returned HTTP $upload_status" ;;
         *) fail "Arch upload failed (HTTP $upload_status)." ;;
     esac
-    # Reconcile duplicate or interrupted writes without replacing a release.
-    for delay in 0 1 2 4; do
-        if ((delay)); then sleep "$delay"; fi
-        status=$(download "$url" "$temp/$name") || status=000
-        case $status in 404|000|5??) continue ;; *) break ;; esac
-    done
+    printf 'Arch upload HTTP %s. Checking the public package and signature.\n' "$upload_status"
+    await_download "$url" "$temp/$name"
+elif [[ $status != 200 ]]; then
+    fail "Arch package lookup failed (HTTP $status)."
 fi
-[[ $status == 200 ]] || fail "Arch package download failed (HTTP $status)."
 cmp -s "$assets/$name" "$temp/$name" || fail 'Registry bytes conflict with release. The existing Arch package was retained.'
-[[ $(download "$url.sig" "$temp/$name.sig") == 200 ]] || fail 'Could not retrieve the Arch package signature.'
+await_download "$url.sig" "$temp/$name.sig"
 signer=$("${gpg_cmd[@]}" --status-fd=1 --verify "$temp/$name.sig" "$temp/$name" |
     awk '$2 == "VALIDSIG" {print $NF}') || fail 'Invalid Arch package signature.'
 [[ $signer == "$fingerprint" ]] || fail 'Unexpected Arch package signer.'

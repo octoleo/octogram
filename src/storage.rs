@@ -18,13 +18,13 @@ use std::{
     },
 };
 
-const MARKER: &str = ".octogram-revoked";
-const SIGNED_OUT: &str = ".octogram-signed-out";
+pub(crate) const REVOKED: &str = ".octogram-revoked";
+pub(crate) const SIGNED_OUT: &str = ".octogram-signed-out";
 
 // Keep a durable tombstone outside the encrypted volume. A service restart
 // must never replay an old bootstrap bundle after confirmed device logout.
 fn finish_logout(dir: &Path) -> Result<()> {
-    fs::rename(dir.join(MARKER), dir.join(SIGNED_OUT))?;
+    fs::rename(dir.join(REVOKED), dir.join(SIGNED_OUT))?;
     File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -45,7 +45,7 @@ impl Revocation {
     }
 
     fn mark(&self) -> Result<()> {
-        let path = self.dir.join(MARKER);
+        let path = self.dir.join(REVOKED);
         if !path.try_exists()? {
             File::create_new(path)?.sync_all()?;
             File::open(&self.dir)?.sync_all()?;
@@ -61,6 +61,10 @@ impl Revocation {
 pub struct Storage {
     pub root: PathBuf,
     pub revoke: Arc<Revocation>,
+    // Lock the profile directory outside any FUSE mount. The service and
+    // administrative CLIs share it except during setup, import and cleanup.
+    pub(crate) guard: File,
+    interactive: bool,
     vault: Option<Vault>,
 }
 
@@ -74,7 +78,7 @@ fn private(path: PathBuf) -> Result<PathBuf> {
     config::private_dir(Some(path))
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
@@ -87,10 +91,14 @@ impl Storage {
     }
 
     pub fn signed_out(&self) -> Result<bool> {
-        Ok(self.revoke.dir.join(SIGNED_OUT).try_exists()?)
+        Ok(self.revoke.lost()
+            || self.revoke.dir.join(REVOKED).try_exists()?
+            || (self.revoke.dir.join(SIGNED_OUT).try_exists()?
+                && !self.account_root()?.join("account").try_exists()?))
     }
 
     pub fn open(base: PathBuf, name: Option<&str>, mode: OpenMode) -> Result<Self> {
+        let interactive = matches!(mode, OpenMode::Interactive);
         let (root, dir, vault) = if let Some(name) = name {
             ensure!(
                 valid_name(name),
@@ -115,12 +123,27 @@ impl Storage {
             (vault.mount.clone(), dir, Some(vault))
         } else {
             // Existing single-account installations may use their own encrypted mount.
-            if base.join(MARKER).try_exists()? {
-                clean_known(&base)?;
-                bail!("Finished previous logout. Authenticate again.");
-            }
             (base.clone(), base, None)
         };
+        let guard = File::open(&dir)?;
+        if interactive {
+            guard
+                .try_lock()
+                .context("Stop this account before signing in")?;
+        } else {
+            guard
+                .try_lock_shared()
+                .context("Account initialization in progress")?;
+        }
+        if vault.is_none() && dir.join(REVOKED).try_exists()? {
+            // A service may still be draining TDLib after recording logout.
+            // Do not let a simultaneous CLI purge its open databases.
+            guard.try_lock().context("Account logout in progress")?;
+            if dir.join(REVOKED).try_exists()? {
+                clean_known(&dir)?;
+            }
+            bail!("Finished previous logout. Authenticate again.");
+        }
         let revoke = Arc::new(Revocation {
             dir,
             lost: AtomicBool::new(false),
@@ -128,6 +151,8 @@ impl Storage {
         Ok(Self {
             root,
             revoke,
+            guard,
+            interactive,
             vault,
         })
     }
@@ -138,10 +163,24 @@ impl Storage {
             if let Some(mut vault) = self.vault.take() {
                 vault.release(true)?;
             } else {
+                self.guard
+                    .try_lock()
+                    .context("Logout pending. Other account commands are still exiting.")?;
                 clean_known(&self.root)?;
             }
             marked?;
             bail!("Telegram authorization lost. Local account removed. Authenticate again.");
+        }
+        // Keep the logout record through a failed or interrupted sign-in.
+        // Only an explicit login with a verified account can retire it.
+        let signed_out = self.revoke.dir.join(SIGNED_OUT);
+        if self.interactive && signed_out.try_exists()? {
+            let root = self.account_root()?;
+            if root.join("account").try_exists()? {
+                config::account_id(&root)?;
+                fs::remove_file(signed_out)?;
+                File::open(&self.revoke.dir)?.sync_all()?;
+            }
         }
         if let Some(mut vault) = self.vault.take() {
             vault.release(false)?;
@@ -225,9 +264,9 @@ impl Vault {
         guard.lock()?;
         // Check under the mount lock before creating any volume or key. A
         // subsequent interactive setup can authorize a new profile normally.
-        if matches!(mode, OpenMode::Import)
+        if !matches!(mode, OpenMode::Interactive)
             && dir.join(SIGNED_OUT).try_exists()?
-            && !dir.join(MARKER).try_exists()?
+            && !dir.join(REVOKED).try_exists()?
             && !dir.join("encrypted/gocryptfs.conf").try_exists()?
         {
             bail!("Telegram signed out. Run octogram setup to authorize this profile again.");
@@ -245,7 +284,7 @@ impl Vault {
             guard,
             lease: None,
         };
-        if dir.join(MARKER).try_exists()? {
+        if dir.join(REVOKED).try_exists()? {
             lease.try_lock().context("Account logout in progress")?;
             vault.erase()?;
             bail!("Finished previous logout. Authenticate again.");
@@ -383,7 +422,7 @@ impl Vault {
             Err(TryLockError::WouldBlock) => false,
             Err(TryLockError::Error(e)) => return Err(e.into()),
         };
-        if revoke || self.dir.join(MARKER).try_exists()? {
+        if revoke || self.dir.join(REVOKED).try_exists()? {
             // Destroy the local key even if a concurrent CLI is still exiting.
             remove_file(&self.key)?;
             File::open(self.key.parent().unwrap())?.sync_all()?;
@@ -411,14 +450,28 @@ impl Drop for Vault {
 mod tests {
     use super::*;
     #[test]
-    fn signed_out_import_does_not_recreate_a_vault() -> Result<()> {
+    fn signed_out_restart_does_not_recreate_a_vault() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let keys = tempfile::tempdir()?;
         File::create_new(dir.path().join(SIGNED_OUT))?;
         assert!(Vault::acquire(dir.path(), keys.path(), OpenMode::Import).is_err());
+        assert!(Vault::acquire(dir.path(), keys.path(), OpenMode::Existing).is_err());
         assert!(!dir.path().join("encrypted").try_exists()?);
         assert!(fs::read_dir(keys.path())?.next().is_none());
         Ok(())
+    }
+
+    #[test]
+    fn profile_initialization_excludes_other_commands_but_serving_shares() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = |mode| Storage::open(dir.path().into(), None, mode);
+        let login = open(OpenMode::Interactive)?;
+        assert!(open(OpenMode::Import).is_err());
+        login.finish()?;
+        let service = open(OpenMode::Existing)?;
+        assert!(open(OpenMode::Interactive).is_err());
+        open(OpenMode::Existing)?.finish()?;
+        service.finish()
     }
 
     #[test]
@@ -433,13 +486,24 @@ mod tests {
         fs::write(root.join("keep.txt"), "unrelated")?;
         let state = Storage::open(root.clone(), None, OpenMode::Existing)?;
         state.revoke.record();
+        assert!(Storage::open(root.clone(), None, OpenMode::Existing).is_err());
+        assert!(root.join("credentials.json").is_file());
         drop(state);
         assert!(Storage::open(root.clone(), None, OpenMode::Existing).is_err());
         assert!(root.join("keep.txt").exists() && sibling.join("sentinel").exists());
-        for name in ["credentials.json", "webhooks.sqlite3-wal", "files", MARKER] {
+        for name in ["credentials.json", "webhooks.sqlite3-wal", "files", REVOKED] {
             assert!(!root.join(name).try_exists()?);
         }
         assert!(!valid_name("../account-b") && valid_name("account-a"));
+        let retry = Storage::open(root.clone(), None, OpenMode::Interactive)?;
+        retry.finish()?;
+        assert!(root.join(SIGNED_OUT).is_file());
+        let login = Storage::open(root.clone(), None, OpenMode::Interactive)?;
+        assert!(login.signed_out()?);
+        config::pin_account(&login.account_root()?, 7)?;
+        assert!(!login.signed_out()?);
+        login.finish()?;
+        assert!(!root.join(SIGNED_OUT).try_exists()?);
         Ok(())
     }
 }
