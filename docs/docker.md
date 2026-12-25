@@ -227,13 +227,20 @@ Use an encrypted storage location outside the checkout. The following backup cov
 
 Set `OCTOGRAM_IMAGE` in `.env` to the desired tag or use `ghcr.io/octoleo/octogram:latest` to follow stable releases. Keep the same project name, data mount and internal state path. Check the resolved image before pulling. A restart invalidates temporary signed media links.
 
+To enable [Applications](applications.md) on a 0.4.0 Compose installation,
+also update the Compose file to 0.5.0 or add `- OCTOGRAM_APPLICATIONS_ORIGIN`
+to the service's environment list. The older file does not forward that setting.
+Existing single-account and managed deployments can leave pairing disabled.
+
 ```bash
 docker compose config --images
 docker compose pull
 docker compose up -d --wait
 docker compose exec -T octogram octogram --version
-docker compose exec -T octogram octogram token list
 ```
+
+For a managed installation, check `docker compose exec -T octogram octogram account list`.
+For a single account use `docker compose exec -T octogram octogram token list`.
 
 Never use `docker compose down --volumes` on a session you want to keep. To recover, stop the old service and restore a trusted backup into a fresh project volume. If using bind mounts, select a **new empty** host directory instead. Review restored permissions before starting.
 

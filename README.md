@@ -2,7 +2,7 @@
 
 Give a PHP script or JavaScript service read-only access to one Telegram feed, or authorize an application to publish to specific chats. OctoGram runs a Telegram **user account** through [TDLib](https://core.telegram.org/tdlib) and exposes a Rust/Axum REST API. No bot token is required for the user account. A separate, optional bot can publish callback keyboards. This is an independent client that uses the Telegram API.
 
-[Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [Multiple accounts](docs/managed.md) · [Portable sessions](docs/sessions.md) · [Arch and AppImage](docs/linux.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [Webhooks](docs/webhooks.md) · [Publishing](docs/publishing.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
+[Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [Multiple accounts](docs/managed.md) · [Applications](docs/applications.md) · [Portable sessions](docs/sessions.md) · [Arch and AppImage](docs/linux.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [Webhooks](docs/webhooks.md) · [Publishing](docs/publishing.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
 
 ## 1. Install
 
@@ -144,6 +144,8 @@ cargo test --locked
 cargo build --locked
 bash tests/cli.sh
 bash tests/session.sh
+bash tests/managed.sh
+node tests/applications.mjs
 bash tests/live-workspace.sh
 bash tests/storage.sh
 bash tests/apt.sh

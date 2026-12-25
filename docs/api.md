@@ -2,7 +2,9 @@
 
 The default origin is `http://127.0.0.1:8787`. Use HTTPS for remote calls.
 Import [openapi.yaml](openapi.yaml) into your API client for request and response schemas.
-Use one `Authorization: Bearer` header per request. The three message media routes also accept a [temporary signed URL](media.md) in place of this header. All routes except `GET /healthz` require a grant. A valid token cannot access IDs outside that grant. The TDLib client route validates every operation against its pinned catalog.
+CLI and OIDC consumers use one `Authorization: Bearer` header per request. The three message media routes also accept a [temporary signed URL](media.md) in place of this header.
+
+[Applications](applications.md) use the same account routes with `Authorization: DPoP` and a fresh `DPoP` proof. Start with the public `GET /v1/applications/{client}` on an enabled manager. Its pairing operations have their own proof and credential requirements. `GET /healthz` is public. All account data requires a grant. A valid token cannot access IDs outside that grant. The TDLib client route validates every operation against its pinned catalog.
 
 In [managed mode](managed.md) replace `/v1` in every API path below with
 `/v1/accounts/{account}`, for example `GET /v1/accounts/work/chats`.
