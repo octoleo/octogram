@@ -21,18 +21,10 @@ octogram --account work token list
 ```
 
 Use `octogram --account work token create` in place of `octogram token create`
-in the examples below. Omitting `--account` uses the original single-account
+in the examples below. Omitting `--account` uses the default single-account
 directory. A token is valid only for the selected account, even when both
 accounts can see the same group. Grant IDs are local to each account. An
 OIDC identity needs a separate grant on each account it may access.
-
-**Upgrade notice.** Older releases allowed grants to be created before
-Telegram verified the account. The first opening of the access database
-after verification disables all grants that lack an owner and reports how
-many were disabled. A pin saved later cannot prove who originally owned
-them. Before upgrading, record the required chat IDs, scopes and subjects
-with the old `octogram token list`. Reissue the necessary grants on the
-correct account and replace local bearer tokens in your applications.
 
 ## Choose permissions
 

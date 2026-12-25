@@ -1,13 +1,13 @@
 services:
   octogram:
-    image: ${OCTOGRAM_IMAGE:-ghcr.io/octoleo/octogram:0.3.0}
+    image: ${OCTOGRAM_IMAGE:-ghcr.io/octoleo/octogram:0.3.1}
     platform: linux/amd64
     restart: unless-stopped
     stop_grace_period: 50s
     ports:
       - "127.0.0.1:${OCTOGRAM_PORT:-8787}:8787"
     volumes:
-      - octogram-data:/var/lib/octogram
+      - "${OCTOGRAM_DATA_DIR:-octogram-data}:/var/lib/octogram"
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777

@@ -2,6 +2,12 @@
 
 ## Startup and service management
 
+For an existing encrypted package, [import the session](sessions.md) on
+first start. A regular interactive installation keeps its state directly
+under the state directory. An imported installation uses the `session/`
+subdirectory there. Both use exactly the same service and token commands.
+Back up the entire state directory, including hidden files.
+
 Use one dedicated Linux user and one state directory per Telegram account. Run
 `octogram doctor` to check the native library and `octogram setup` to authorize
 Telegram. The packaged unit uses the same defaults as the interactive CLI.
@@ -26,6 +32,8 @@ octogram login
 octogram chats --limit 500
 systemctl --user start octogram.service
 ```
+
+Run `octogram healthcheck` to test the local listener without opening TDLib or the account database. Specify `--listen` if using a custom port.
 
 Only `setup` and `login` prompt for Telegram authentication. A service that loses
 its session exits. End a compromised session from **Telegram → Settings →
@@ -59,11 +67,11 @@ octogram --account personal serve --listen 127.0.0.1:8788
 `OCTOGRAM_ACCOUNT` is equivalent to `--account`. Names use letters, digits,
 underscores and hyphens. Route each listener separately at your reverse
 proxy. HTTP callers cannot switch profiles. The default hardened systemd
-unit and the Docker example are for the original unnamed directory.
+unit and the Docker example are for the default unnamed directory.
 Named profiles need permission to mount FUSE and a mount namespace shared
 with their administrative CLI. Do not grant a container broad privileges
 to enable FUSE. In a restricted service, supply a private encrypted
-filesystem from the host as the original single-account state directory.
+filesystem from the host as the default single-account state directory.
 
 Encrypted files live under `accounts/NAME/encrypted` in the state directory.
 The mounted view under `accounts/NAME/open` is accessible to the service
@@ -108,7 +116,7 @@ Shell commands need the same variables exported separately. Do not add
 | Name | Meaning |
 | --- | --- |
 | `OCTOGRAM_STATE_DIR` or `--state-dir` | Defaults to `$XDG_STATE_HOME/octogram` or `~/.local/state/octogram`. Must be private and owned by the service user. |
-| `OCTOGRAM_ACCOUNT` or `--account` | Select a named encrypted profile. Omit for the original single-account directory. |
+| `OCTOGRAM_ACCOUNT` or `--account` | Select a named encrypted profile. Omit for the default single-account directory. |
 | `OCTOGRAM_KEY_DIR` | Directory for named profile keys. Defaults to `~/.config/octogram/keys`. Keep it outside the state tree. |
 | `OCTOGRAM_LISTEN` or `serve --listen` | Socket address. Defaults to `127.0.0.1:8787`. |
 | `OCTOGRAM_TDLIB` | Optional absolute path to a trusted `libtdjson.so`. Otherwise OctoGram checks its packaged location, adjacent archive library and system loader. |
@@ -126,6 +134,8 @@ Monitor delivery failures, backlog, drops and service logs separately from
 the Telegram session readiness probe.
 
 ## Protect the account
+
+For imported accounts, all relative paths below refer to the active `session/` subdirectory.
 
 The setup wizard keeps the Telegram application credentials and generated
 database key in `credentials.json` (0600) in the state directory (0700).

@@ -1,7 +1,7 @@
-# Install OctoGram on Ubuntu
+# Install OctoGram on Ubuntu or Debian
 
 OctoGram uses the [OctoLeo package feed](https://get.vastdevelopmentmethod.com/octoleo/-/packages/debian/octogram)
-for Ubuntu **24.04 LTS** (Noble) and **26.04 LTS** (Resolute) on amd64.
+for Ubuntu **24.04 LTS** (Noble) and **26.04 LTS** (Resolute), and Debian **13** (Trixie) on amd64.
 If you already use this feed for OctoVault or JoomChecker, skip to
 [Install and verify](#install-and-verify). Downloads are public.
 
@@ -15,7 +15,7 @@ sudo apt-get install -y ca-certificates curl gnupg
 sudo bash scripts/configure-vdm-apt.sh
 ```
 
-Without a checkout, run this block in Bash. It checks the Ubuntu release
+Without a checkout, run this block in Bash. It checks the operating system release
 and the [reviewed signing key](../.github/vdm-apt-fingerprint) before installing
 a keyring scoped to this repository.
 
@@ -24,8 +24,8 @@ a keyring scoped to this repository.
 set -euo pipefail
 source /etc/os-release
 case "$ID/$VERSION_ID/${VERSION_CODENAME:-}/$(dpkg --print-architecture)" in
-    ubuntu/24.04/noble/amd64|ubuntu/26.04/resolute/amd64) ;;
-    *) echo 'Expected Ubuntu 24.04 or 26.04 on amd64.' >&2; exit 1 ;;
+    ubuntu/24.04/noble/amd64|ubuntu/26.04/resolute/amd64|debian/13/trixie/amd64) ;;
+    *) echo 'Expected Ubuntu 24.04, Ubuntu 26.04 or Debian 13 on amd64.' >&2; exit 1 ;;
 esac
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl gnupg
@@ -65,14 +65,10 @@ sudo apt-get install -y octogram &&
 octogram --version
 ```
 
-Run [Telegram setup](../README.md) as the account that will operate OctoGram.
+Run [Telegram setup](../README.md) or [start from a saved session](sessions.md) as the account that will operate OctoGram.
 Use that same account and state directory when managing tokens.
 
 ## Upgrade or remove
-
-**Before upgrading from 0.2.x**, run `octogram token list` as the service
-user with the old binary. Record each required policy privately. See the
-[0.3.0 upgrade steps](changelog.md#upgrading-from-02x) for grant replacement.
 
 For a running installation using the packaged user service, run these
 commands from the service user's shell.

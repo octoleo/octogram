@@ -14,3 +14,7 @@
 
 # Keep local LiveTest keys out of source control.
 **/live-test.key
+
+# Deployment inputs belong outside the checkout.
+**/session.key
+**/session.tar.gpg

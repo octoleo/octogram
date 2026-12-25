@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 
 case ${1:-} in
     24.04|26.04) suite="ubuntu$1" ;;
-    *) echo "Usage: bash scripts/package.sh 24.04|26.04" >&2; exit 2 ;;
+    13) suite=debian13 ;;
+    *) echo "Usage: bash scripts/package.sh 24.04|26.04|13" >&2; exit 2 ;;
 esac
 [[ $(dpkg --print-architecture) == amd64 ]] || { echo "An amd64 build host is required." >&2; exit 1; }
 version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
@@ -23,6 +24,8 @@ doc="$deb/usr/share/doc/octogram"
 # Only stage known source documentation, never a working copy or a user's state.
 install -Dm755 target/release/octogram "$archive/octogram"
 install -Dm755 "$OCTOGRAM_TDLIB" "$archive/lib/libtdjson.so"
+install -Dm755 scripts/session-setup.sh "$archive/scripts/session-setup.sh"
+install -Dm644 packaging/octogram.service "$archive/packaging/octogram.service"
 install -m644 README.md LICENSE "${OCTOGRAM_TDLIB%/*}/LICENSE_1_0.txt" "$archive/"
 shopt -s nullglob
 for file in docs/*.md docs/*.yaml docs/openapi*.json examples/*.php examples/*.js examples/*.mjs examples/*.md; do
@@ -31,8 +34,9 @@ for file in docs/*.md docs/*.yaml docs/openapi*.json examples/*.php examples/*.j
 done
 
 install -Dm755 "$archive/octogram" "$deb/usr/bin/octogram"
+install -Dm755 "$archive/scripts/session-setup.sh" "$deb/usr/bin/octogram-session-setup"
 install -Dm755 "$archive/lib/libtdjson.so" "$deb/usr/lib/octogram/libtdjson.so"
-install -Dm644 packaging/octogram.service "$deb/usr/lib/systemd/user/octogram.service"
+install -Dm644 "$archive/packaging/octogram.service" "$deb/usr/lib/systemd/user/octogram.service"
 install -d "$doc" "$deb/DEBIAN"
 install -m644 "$archive"/{README.md,LICENSE,LICENSE_1_0.txt} "$doc/"
 for folder in docs examples; do
@@ -48,7 +52,7 @@ Section: net
 Priority: optional
 Homepage: https://github.com/octoleo/octogram
 Installed-Size: $(du -sk "$deb/usr" | cut -f1)
-Depends: ca-certificates, libc6, libgcc-s1, libssl3t64, libstdc++6, zlib1g
+Depends: bash, ca-certificates, coreutils, gpg, libc6, libgcc-s1, libssl3t64, libstdc++6, openssl, tar, zlib1g
 Recommends: gocryptfs
 Description: Scoped HTTP access to a Telegram user account
  OctoGram exposes Telegram chats through a Rust REST service backed by TDLib.

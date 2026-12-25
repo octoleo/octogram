@@ -24,15 +24,15 @@ owner=${owner,,}
 : "${VDM_PACKAGES_USER:?Set the Gitea publishing username}" "${VDM_PACKAGES_TOKEN:?Set the Gitea package write token}"
 
 root_url="$origin/api/packages/$owner/debian"
-suites=(noble resolute)
-releases=(24.04 26.04)
+suites=(noble resolute trixie)
+releases=(ubuntu24.04 ubuntu26.04 debian13)
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
 curl_options=(--silent --show-error --proto '=https' --connect-timeout 15 --max-time 120)
 
-# Check BOTH variants and their release manifests before making a registry change.
+# Check all variants and their release manifests before making a registry change.
 for release in "${releases[@]}"; do
-    name="${package}_${version}_ubuntu${release}_amd64.deb"
+    name="${package}_${version}_${release}_amd64.deb"
     deb="$assets/$name"
     [[ -f $deb && ! -L $deb ]] || fail "Missing release asset: $name"
     [[ $(dpkg-deb -f "$deb" Package) == "$package" &&
@@ -40,7 +40,7 @@ for release in "${releases[@]}"; do
     $(dpkg-deb -f "$deb" Architecture) == amd64 ]] || fail "Unexpected package metadata: $name"
     # The same manifest also contains the standalone tarball. Require one exact
     # entry for the package and never follow paths supplied by a manifest.
-    manifest="$assets/SHA256SUMS-ubuntu$release"
+    manifest="$assets/SHA256SUMS-$release"
     [[ -f $manifest && ! -L $manifest ]] || fail "Missing release manifest: $manifest"
     checksum=$(sha256sum <"$deb")
     expected=$(awk -v file="$name" '$2 == file {print $1}' "$manifest")
@@ -56,7 +56,7 @@ download() {
 mkdir -p -- "$verified"
 for i in "${!suites[@]}"; do
     suite=${suites[$i]}
-    name="${package}_${version}_ubuntu${releases[$i]}_amd64.deb"
+    name="${package}_${version}_${releases[$i]}_amd64.deb"
     pool="$root_url/pool/$suite/main"
     url="$pool/${package}_${version}_amd64.deb"
     status=$(download "$url") || fail "Anonymous registry lookup failed: $url"

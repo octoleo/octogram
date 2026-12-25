@@ -1,13 +1,13 @@
 # Build OctoGram with TDLib on Linux
 
-The Ubuntu packages and standalone archives include the native library. Use
+The APT and Arch packages, AppImage and standalone archives include the native library. Use
 this guide for source builds and Cargo installations. OctoGram loads
 `libtdjson.so` at runtime, so building the Rust binary alone does not install
 Telegram support.
 
 ## Build the native library
 
-From an OctoGram checkout on Ubuntu 24.04 or 26.04, install the build
+From an OctoGram checkout on Debian 13, Ubuntu 24.04 or Ubuntu 26.04, install the build
 dependencies and compile the JSON target as an ordinary user.
 
 ```bash

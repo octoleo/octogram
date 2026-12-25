@@ -30,6 +30,29 @@ export work
 printf '%s\n' -42 -43 | script -qec 'bash scripts/live-setup.sh "$work/octogram" "$work/new"' /dev/null >/dev/null
 test -z "$(ls -A "$TMPDIR")"
 test "$(stat -c %a "$work/new/live-test.key")" = 600
+# Import each login independently using the public CLI. Only the chosen
+# installation can be opened, and no test metadata or test grants are copied.
+for role in a b; do
+    args=()
+    expected=7
+    if [[ $role == b ]]; then args+=(--session-profile b); expected=8; fi
+    state="$work/selected/$role"
+    : >"$work/service"
+    "$work/octogram" --state-dir "$state" serve --listen 127.0.0.1:0 \
+        --session-file "$work/new/live-test.tar.gpg" --session-key-file "$work/new/live-test.key" \
+        "${args[@]}" >"$work/service" 2>&1 &
+    runner=$!
+    for ((i=0;i<150;i++)); do
+        grep -q 'OctoGram listening on' "$work/service" && break
+        kill -0 "$runner" 2>/dev/null || break
+        sleep .1
+    done
+    kill -TERM "$runner" 2>/dev/null || true
+    wait "$runner" || { cat "$work/service" >&2; exit 1; }
+    grep -q 'OctoGram listening on' "$work/service"
+    [[ $(<"$state/session/account") == "$expected" && ! -e $state/targets.json ]]
+    [[ $("$work/octogram" --state-dir "$state" token list) == '[]' ]]
+done
 run_failure() {
     if bash scripts/live-test.sh "$work/octogram" "$work/new/live-test.tar.gpg" >"$work/log" 2>&1; then
         echo 'Unexpected LiveTest success' >&2

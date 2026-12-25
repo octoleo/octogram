@@ -1,0 +1,16 @@
+# First start only. Run with -f compose.yaml -f compose.import.yaml.
+services:
+  octogram:
+    restart: "no"
+    volumes:
+      - type: bind
+        source: ${OCTOGRAM_SESSION_DIR:?Set the private host directory containing the session key}
+        target: /run/octogram
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      - OCTOGRAM_SESSION_KEY_FILE=${OCTOGRAM_SESSION_KEY_FILE:-/run/octogram/session.key}
+      - OCTOGRAM_SESSION_FILE
+      - OCTOGRAM_SESSION_URL
+      - OCTOGRAM_SESSION_PROFILE
