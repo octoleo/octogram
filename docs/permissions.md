@@ -21,7 +21,7 @@ octogram --account work token list
 ```
 
 Use `octogram --account work token create` in place of `octogram token create`
-in the examples below. Omitting `--account` uses the original single-account
+in the examples below. Omitting `--account` uses the default single-account
 directory. A token is valid only for the selected account, even when both
 accounts can see the same group. Grant IDs are local to each account. An
 OIDC identity needs a separate grant on each account it may access.

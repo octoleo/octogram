@@ -4,7 +4,7 @@ The [CI workflow](../.github/workflows/ci.yml) runs on pull requests and
 pushes to `main`. To publish, merge a new stable `X.Y.Z` in `Cargo.toml`
 with its updated `Cargo.lock`. Update the OpenAPI version, Compose image,
 `.env.example`, README and Docker examples together. Add the user-facing
-changes and upgrade steps to the [release notes](changelog.md).
+changes to the [release notes](changelog.md).
 CI checks the OpenAPI version and both Compose defaults against Cargo.
 It derives the image tags and package names from the same version.
 
@@ -22,7 +22,10 @@ the tag in advance. GitHub creates it when CI publishes the release.
   and secret `VDM_PACKAGES_TOKEN` for a Gitea user with package write access.
   The repository variable `VDM_PACKAGES_URL` defaults to
   `https://get.vastdevelopmentmethod.com`. Keep it at repository level for
-  the independent APT checks.
+  the independent APT checks. The `octoleo` Arch repository uses a separate
+  [signing key](../.github/vdm-arch-fingerprint). To read its public fingerprint,
+  run `bash scripts/publish-vdm-arch.sh --probe`. Confirm an unexpected change
+  with the registry administrator before changing either pin.
 - Set the Actions secret `CARGO_REGISTRY_TOKEN` at repository level or in
   the `crates-io` environment. The first publication requires permission to
   create the crate. For subsequent releases, either keep a suitably scoped
@@ -40,21 +43,31 @@ the tag in advance. GitHub creates it when CI publishes the release.
 ## What a release verifies
 
 1. Test Rust, the API and the publishers. Build the CLI and pinned TDLib on
-   Ubuntu 24.04 and 26.04 amd64. Test both Debian packages and tarballs.
-2. Build a non-root Linux amd64 image from the tested Noble package. Run
+   Ubuntu 24.04, Ubuntu 26.04 and Debian 13 amd64. Test every package and
+   tarball. Build a pacman package from the verified Trixie binaries and
+   a portable AppImage from Noble. Run both and check TDLib. Test local,
+   HTTPS and two-profile imports with synthetic Telegram accounts.
+2. Build a non-root Linux amd64 image from the tested Trixie package. Run
    `doctor` with the real TDLib, then use a local Telegram fixture to test
-   Compose setup, volume persistence, health, authorized reads and revocation.
+   Compose setup, health, authorized reads and revocation. Replace the
+   previous release container on the same volume and verify databases,
+   tokens, webhooks, pending retries, media and a separate host bind mount.
    In **Packaged CLI and API**, LiveTest then runs the extracted Noble archive
    with two real Telegram accounts. This step must succeed before staging.
-3. Stage eight files in a GitHub draft at the tested commit. Each Ubuntu suite
+3. Stage 16 files in a GitHub draft at the tested commit. Each APT suite
    has a Debian package, standalone archive and SHA-256 manifest. Docker has
-   a compressed image archive and its own manifest.
+   a compressed image archive and its own manifest. Arch has a package,
+   PKGBUILD and manifest. AppImage has an executable and manifest.
 4. Publish missing packages to VDM and compare public downloads with the draft.
-   Fresh Noble and Resolute runners use the [signed APT source](apt.md), verify
+   Fresh Noble, Resolute and Trixie environments use the [signed APT source](apt.md), verify
    the candidate and digest, install the package, run the CLI and TDLib, and
-   purge it. A conflicting package stops publication.
+   purge it. The Arch publisher probes the VDM registry, matches its public
+   key against the reviewed fingerprint and verifies the signature and
+   downloaded package bytes. If that registry is unavailable (404 or 410),
+   the job reports GitHub as the Arch download source. A conflicting package
+   stops publication.
 5. Verify the draft, publish by release ID, then check the public tag,
-   commit and all eight downloads. On a transient error, read back GitHub's
+   commit and all 16 downloads. On a transient error, read back GitHub's
    state before retrying the same draft.
 6. Publish GHCR and crates.io in independent jobs. GHCR loads the verified
    archive, pushes `X.Y.Z` and `vX.Y.Z`, then moves `latest` only for the
@@ -83,5 +96,5 @@ choose `main` and enable **publish**. Select only **crates_io** to retry
 Cargo alone for an existing GitHub release.
 
 CI reuses the original release files, including their build timestamps.
-If a draft upload stopped before all eight files arrived, inspect the draft
+If a draft upload stopped before all 16 files arrived, inspect the draft
 and registry before retrying. Use a new version for changed release bytes.

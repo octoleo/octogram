@@ -37,6 +37,7 @@ for role in a b; do
     expected=7
     if [[ $role == b ]]; then args+=(--session-profile b); expected=8; fi
     state="$work/selected/$role"
+    : >"$work/service"
     "$work/octogram" --state-dir "$state" serve --listen 127.0.0.1:0 \
         --session-file "$work/new/live-test.tar.gpg" --session-key-file "$work/new/live-test.key" \
         "${args[@]}" >"$work/service" 2>&1 &

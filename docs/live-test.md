@@ -1,5 +1,8 @@
 # Running LiveTest in a workspace
 
+For normal service deployment use the [single-account setup script](sessions.md).
+The two-account fixture below remains dedicated to integration testing.
+
 Use the compiled OctoGram binary and its bundled TDLib on a Linux worker.
 The test starts two processes on separate `127.0.0.1:0` listeners, checks
 `/healthz`, issues short-lived API tokens through the CLI and makes HTTP

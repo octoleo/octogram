@@ -8,7 +8,7 @@ use std::{
     env,
     fs::{self, File},
     io::{self, Read, Seek, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -101,15 +101,12 @@ impl Import {
         decrypt(dir, key)?;
         let profile = self.session_profile.as_deref().unwrap_or("a");
         let selected = extract(dir, profile)?;
-        let id = config::account_id(&selected)?;
+        let id = config::account_id(&selected)?.to_string();
         config::validate_bundle(&selected)?;
         if dir.join("targets.json").is_file() {
             let targets: serde_json::Value =
                 serde_json::from_slice(&fs::read(dir.join("targets.json"))?)?;
-            ensure!(
-                targets[profile] == id.to_string(),
-                "LiveTest account mismatch"
-            );
+            ensure!(targets[profile] == id, "LiveTest account mismatch");
         }
         File::create_new(selected.join(MARKER))?.sync_all()?;
         File::open(&selected)?.sync_all()?;
@@ -137,6 +134,10 @@ fn regular_file(path: &Path) -> Result<File> {
 
 fn key_file(path: &Path) -> Result<File> {
     let mut file = regular_file(path)?;
+    ensure!(
+        file.metadata()?.permissions().mode() & 0o077 == 0,
+        "Use a private session key file (0400 or 0600)"
+    );
     let mut bytes = Vec::new();
     (&mut file).take(66).read_to_end(&mut bytes)?;
     let key = bytes.strip_suffix(b"\n").unwrap_or(&bytes);

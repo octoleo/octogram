@@ -70,10 +70,10 @@ Keep private metadata, SQLite side files and any import records with the data. A
 
 ## Start from an encrypted session package
 
-Create a fresh package on a trusted Linux machine using [session-setup.sh](../scripts/session-setup.sh) with the OctoGram binary, Bash, OpenSSL, GNU tar and GnuPG. Use a new private output directory. This setup needs only your own Telegram login.
+[Prepare a session package](sessions.md#prepare-the-package) on a trusted Linux machine. Use a new private output directory. This setup needs only your own Telegram login. With the APT or Arch package installed, run the following command.
 
 ```bash
-bash scripts/session-setup.sh octogram "$HOME/octogram-session"
+octogram-session-setup octogram "$HOME/octogram-session"
 ```
 
 Keep the resulting `session.key` separate from `session.tar.gpg` in storage. The package initializes one fresh volume. Avoid running copies of the same Telegram authorization concurrently. Telegram can invalidate the session.
@@ -120,7 +120,7 @@ After success, remove only the temporary copies. Preserve your originals private
 ```bash
 sudo rm -f -- "${OCTOGRAM_SESSION_DIR:?}/session.key" "$OCTOGRAM_SESSION_DIR/session.tar.gpg"
 sudo rmdir -- "$OCTOGRAM_SESSION_DIR"
-unset OCTOGRAM_SESSION_DIR OCTOGRAM_SESSION_FILE OCTOGRAM_SESSION_URL
+unset OCTOGRAM_SESSION_DIR OCTOGRAM_SESSION_FILE OCTOGRAM_SESSION_URL OCTOGRAM_SESSION_PROFILE
 ```
 
 The standard package needs no profile. To select the second account from a [LiveTest](live-test.md) package, stage its key and archive under the names above and export `OCTOGRAM_SESSION_PROFILE=b` before boot. The default is `a`. Do not share a running test authorization with the release tests.

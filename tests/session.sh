@@ -4,6 +4,11 @@ set +x
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+encrypted=false
+if [[ ${1:-} == --encrypted ]]; then
+    encrypted=true
+    shift
+fi
 work=$(mktemp -d)
 pid= server=
 stop_service() {
@@ -45,6 +50,7 @@ if script -qec 'bash scripts/session-setup.sh "$work/setup" "$work/input"' /dev/
     echo 'Session setup reused an existing directory.' >&2; exit 1
 fi
 start() {
+    : >"$work/output"
     "$work/real" --state-dir "$state" serve --listen 127.0.0.1:0 "$@" >"$work/output" 2>&1 &
     pid=$!
     for ((i=0;i<200;i++)); do
@@ -70,7 +76,45 @@ reject() {
         echo 'Secret logged during import' >&2; exit 1
     fi
 }
+
+if [[ $encrypted == true ]]; then
+    # Use a real gocryptfs mount with its own private key directory. The CLI
+    # must share the active mount and resolve the same account after remount.
+    export HOME="$work" OCTOGRAM_ACCOUNT=work OCTOGRAM_KEY_DIR="$work/profile-keys"
+    state="$work/profiles"
+    profile="$state/accounts/work"
+    start --session-file "$archive" --session-key-file "$key"
+    mountpoint -q "$profile/open"
+    [[ $(<"$profile/open/session/db/fixture") == session-data ]]
+    "$work/real" --state-dir "$state" token create --name private-feed --chat -42 \
+        --scope messages:read --expires 1h >/dev/null
+    stop_service
+    [[ -f $profile/encrypted/gocryptfs.conf && ! -e $profile/open/session ]]
+    if grep -rFaql session-data "$profile/encrypted"; then
+        echo 'Session data found in plaintext in the encrypted profile.' >&2; exit 1
+    fi
+    start
+    "$work/real" --state-dir "$state" token list |
+        jq -e 'length == 1 and .[0].account_id == 7 and .[0].name == "private-feed"' >/dev/null
+    stop_service
+    OCTOGRAM_FIXTURE=revoked reject
+    [[ ! -d $profile/encrypted && -z $(ls -A "$OCTOGRAM_KEY_DIR") ]]
+    reject --session-file "$archive" --session-key-file "$key"
+    [[ ! -e $profile/encrypted && -z $(ls -A "$OCTOGRAM_KEY_DIR") ]]
+    echo 'Verified named session import, CLI grants, encrypted remount and revocation.'
+    exit 0
+fi
+
+state=$work/partial
+mkdir "$state"
+echo existing > "$state/credentials.json"
+reject --session-file "$archive" --session-key-file "$key"
+[[ $(<"$state/credentials.json") == existing && ! -e $state/session ]]
 state=$work/local
+chmod 0644 "$key"
+reject --session-file "$archive" --session-key-file "$key"
+chmod 0600 "$key"
+reject --session-file "$archive" --session-key-file "$key" --session-profile b
 openssl rand -hex 32 > "$work/bad.key"
 printf 'bad archive' > "$work/corrupt"
 reject --session-file "$archive" --session-key-file "$work/bad.key"
@@ -84,7 +128,7 @@ gpg --no-options --homedir "$work/keys" --batch --no-autostart --no-symkey-cache
 tar -C "$work" -xf "$work/plain"
 ln -s /etc/passwd "$work/session/db/invalid"
 tar -C "$work" -cf - session | gpg --no-options --homedir "$work/keys" --batch --no-autostart \
-    --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 \
+    --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --s2k-count 65011712 --symmetric --cipher-algo AES256 \
     --output "$work/link.gpg" 3<"$key"
 reject --session-file "$work/link.gpg" --session-key-file "$key"
 start --session-file "$archive" --session-key-file "$key"

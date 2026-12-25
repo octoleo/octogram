@@ -2,11 +2,11 @@
 
 Give a PHP script or JavaScript service read-only access to one Telegram feed, or authorize an application to publish to specific chats. OctoGram runs a Telegram **user account** through [TDLib](https://core.telegram.org/tdlib) and exposes a Rust/Axum REST API. No bot token is required for the user account. A separate, optional bot can publish callback keyboards. This is an independent client that uses the Telegram API.
 
-[Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [Webhooks](docs/webhooks.md) · [Publishing](docs/publishing.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
+[Install with APT](docs/apt.md) · [Docker Compose](docs/docker.md) · [Portable sessions](docs/sessions.md) · [Arch and AppImage](docs/linux.md) · [API reference](docs/api.md) · [Media playback](docs/media.md) · [Permissions](docs/permissions.md) · [Webhooks](docs/webhooks.md) · [Publishing](docs/publishing.md) · [OpenID Connect](docs/oidc.md) · [PHP and Node.js examples](examples/README.md)
 
 ## 1. Install
 
-**Ubuntu 24.04 or 26.04, amd64.** Use the OctoLeo VDM feed. If you already receive OctoVault or JoomChecker from this feed, run the following commands. Otherwise [add the signing key and repository once](docs/apt.md#add-the-repository-once).
+**Ubuntu 24.04, Ubuntu 26.04 or Debian 13, amd64.** Use the OctoLeo VDM feed. If you already receive OctoVault or JoomChecker from this feed, run the following commands. Otherwise [add the signing key and repository once](docs/apt.md#add-the-repository-once).
 
 ```bash
 sudo apt update
@@ -14,15 +14,17 @@ sudo apt install octogram
 octogram doctor
 ```
 
-**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its `SHA256SUMS-ubuntu…` manifest from [v0.3.1](https://github.com/octoleo/octogram/releases/tag/v0.3.1). Both formats include TDLib. To install the Debian package on Noble or Resolute, run the following from the directory containing your two downloads.
+**GitHub Releases.** Download the matching `.deb` or `.tar.gz` and its distribution-specific SHA-256 manifest from [v0.3.1](https://github.com/octoleo/octogram/releases/tag/v0.3.1). Both formats include TDLib. To install the Debian package on Noble, Resolute or Trixie, run the following from the directory containing your two downloads.
 
 ```bash
-suite="ubuntu$(. /etc/os-release && echo "$VERSION_ID")"
+suite="$(. /etc/os-release && printf '%s%s' "$ID" "$VERSION_ID")"
 sha256sum --check --ignore-missing "SHA256SUMS-$suite" &&
 sudo apt install "./octogram_0.3.1_${suite}_amd64.deb"
 ```
 
 For the archive, verify the matching manifest, extract into its own directory, and run `./octogram doctor` there. Keep the adjacent `lib/` folder. The systemd user unit is included in the Debian package.
+
+**Arch Linux and AppImage, x86_64.** The [Linux download guide](docs/linux.md) includes the native `pacman` package, rebuildable `PKGBUILD` and portable command-line AppImage. All include TDLib.
 
 **Docker and Compose, Linux amd64.** The [Docker guide](docs/docker.md) covers sign-in, configuration, persistent storage and upgrades. The [Compose file](https://github.com/octoleo/octogram/blob/v0.3.1/compose.yaml) pins `ghcr.io/octoleo/octogram:0.3.1`. Use `:latest` to follow stable releases. The image includes TDLib. You can also [load it from GitHub Releases](docs/docker.md#load-the-github-release-archive).
 
@@ -35,7 +37,16 @@ docker run --rm ghcr.io/octoleo/octogram:0.3.1 doctor
 
 ## 2. Connect Telegram
 
-For encrypted profiles, follow [named account setup](docs/operations.md#named-encrypted-accounts) and use the same `--account` on every command. The original unnamed setup below requires a protected volume.
+For encrypted profiles, follow [named account setup](docs/operations.md#named-encrypted-accounts) and use the same `--account` on every command. The default setup below requires a protected volume.
+
+**Already have a session package?** Start the server directly on a fresh installation. Supply the two paths once. After the first successful start, use `octogram serve` on the same state directory.
+
+```bash
+octogram serve --session-file "$HOME/octogram-session/session.tar.gpg" \
+    --session-key-file "$HOME/octogram-session/session.key"
+```
+
+See [session setup](docs/sessions.md) for package creation, direct HTTPS downloads, systemd and existing LiveTest packages. The [Compose import example](docs/docker.md#start-from-an-encrypted-session-package) also supports a host data directory. For a new interactive sign-in, follow the steps below.
 
 Run all OctoGram commands as the **same ordinary Linux user**. Obtain your own API ID and hash under [Telegram API development tools](https://my.telegram.org/apps). You need an existing Telegram account.
 
@@ -50,7 +61,7 @@ Find the chat you want in the JSON list. Use its **signed numeric ID** including
 
 ## 3. Start the API
 
-On the APT or Debian installation, run the following as the same user.
+On an APT or pacman installation, run the following as the same user.
 
 ```bash
 systemctl --user daemon-reload
@@ -109,13 +120,15 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 bash tests/cli.sh
+bash tests/session.sh
 bash tests/live-workspace.sh
 bash tests/storage.sh
 bash tests/apt.sh
+bash tests/arch-registry.sh
 bash tests/github.sh
 ```
 
-The CLI test uses a local TDLib fixture. The [native smoke test](docs/tdlib.md) opens the real JSON library without Telegram credentials. See [release instructions](docs/releases.md) for GitHub, VDM APT, GHCR and crates.io.
+The CLI test uses a local TDLib fixture. The [native smoke test](docs/tdlib.md) opens the real JSON library without Telegram credentials. See [release instructions](docs/releases.md) for GitHub, VDM packages, GHCR and crates.io.
 
 [Workspace tests](docs/live-test.md) accept an extracted OctoGram binary. Run the CLI and HTTP checks locally or in CI. LiveTest adds two real Telegram users and a signed webhook receiver on the same worker.
 

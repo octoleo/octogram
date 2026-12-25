@@ -23,7 +23,9 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$work/home" "$work/gnupg"
-env -i HOME="$work/home" PATH="$PATH" "$exe" --state-dir "$work/session" setup
+settings=(HOME="$work/home" PATH="$PATH")
+if [[ -n ${OCTOGRAM_TDLIB:-} ]]; then settings+=("OCTOGRAM_TDLIB=$OCTOGRAM_TDLIB"); fi
+env -i "${settings[@]}" "$exe" --state-dir "$work/session" setup
 test -s "$work/session/account"
 test -s "$work/session/credentials.json"
 test -d "$work/session/db"

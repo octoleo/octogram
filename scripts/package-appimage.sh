@@ -80,7 +80,7 @@ chmod 755 "$work/$image"
 # Exercise the embedded runtime in CI even without a FUSE device.
 (
     cd "$work"
-    unset OCTOGRAM_TDLIB OCTOGRAM_ACCOUNT OCTOGRAM_STATE_DIR APPDIR LD_LIBRARY_PATH
+    unset XDG_STATE_HOME OCTOGRAM_TDLIB OCTOGRAM_ACCOUNT OCTOGRAM_STATE_DIR APPDIR LD_LIBRARY_PATH
     export HOME="$work/home"
     mkdir -m700 "$HOME"
     "./$image" --appimage-extract >/dev/null

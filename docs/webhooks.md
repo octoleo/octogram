@@ -109,7 +109,9 @@ the chat explicitly so OctoGram opens that chat in TDLib.
 
 For a co-located process, use a URL such as `http+unix://localhost/events`
 and provide a signing `secret`. Bind the receiver to `receiver.sock` inside
-the account's private directory. The service sends an HTTP POST to `/events`
+the account's private directory. With the default Docker volume layout, use
+`state/receiver.sock` for interactive setup or `state/session/receiver.sock`
+for an [imported session](sessions.md). The service sends an HTTP POST to `/events`
 over that Unix socket, with the same headers, payloads and retries as HTTPS.
 There is no TCP fallback. A missing socket leaves the delivery queued.
 

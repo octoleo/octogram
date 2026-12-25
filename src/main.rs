@@ -127,9 +127,12 @@ fn main() -> Result<()> {
         return runtime.block_on(execute(cli.command, None));
     }
     let base = config::private_dir(cli.state_dir)?;
-    let initialize = matches!(cli.command, Command::Setup | Command::Login)
-        || matches!(&cli.command, Command::Serve { session, .. } if session.enabled());
-    let state = storage::Storage::open(base, cli.account.as_deref(), initialize)?;
+    let mode = match &cli.command {
+        Command::Setup | Command::Login => storage::OpenMode::Interactive,
+        Command::Serve { session, .. } if session.enabled() => storage::OpenMode::Import,
+        _ => storage::OpenMode::Existing,
+    };
+    let state = storage::Storage::open(base, cli.account.as_deref(), mode)?;
     let result = runtime.block_on(execute(cli.command, Some(&state)));
     // Drop connections and join blocking SQLite work before unmount or purge.
     drop(runtime);

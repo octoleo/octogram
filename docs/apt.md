@@ -65,7 +65,7 @@ sudo apt-get install -y octogram &&
 octogram --version
 ```
 
-Run [Telegram setup](../README.md) as the account that will operate OctoGram.
+Run [Telegram setup](../README.md) or [start from a saved session](sessions.md) as the account that will operate OctoGram.
 Use that same account and state directory when managing tokens.
 
 ## Upgrade or remove

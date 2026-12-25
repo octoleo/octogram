@@ -64,6 +64,12 @@ pub struct Storage {
     vault: Option<Vault>,
 }
 
+pub enum OpenMode {
+    Existing,
+    Interactive,
+    Import,
+}
+
 fn private(path: PathBuf) -> Result<PathBuf> {
     config::private_dir(Some(path))
 }
@@ -84,7 +90,7 @@ impl Storage {
         Ok(self.revoke.dir.join(SIGNED_OUT).try_exists()?)
     }
 
-    pub fn open(base: PathBuf, name: Option<&str>, initialize: bool) -> Result<Self> {
+    pub fn open(base: PathBuf, name: Option<&str>, mode: OpenMode) -> Result<Self> {
         let (root, dir, vault) = if let Some(name) = name {
             ensure!(
                 valid_name(name),
@@ -105,7 +111,7 @@ impl Storage {
                 !key_dir.starts_with(&base),
                 "Keep OCTOGRAM_KEY_DIR outside the state directory"
             );
-            let vault = Vault::acquire(&dir, &key_dir, initialize)?;
+            let vault = Vault::acquire(&dir, &key_dir, mode)?;
             (vault.mount.clone(), dir, Some(vault))
         } else {
             // Existing single-account installations may use their own encrypted mount.
@@ -214,9 +220,18 @@ fn lock_file(dir: &Path, name: &str) -> Result<File> {
 }
 
 impl Vault {
-    fn acquire(dir: &Path, keys: &Path, initialize: bool) -> Result<Self> {
+    fn acquire(dir: &Path, keys: &Path, mode: OpenMode) -> Result<Self> {
         let guard = lock_file(dir, ".mount-lock")?;
         guard.lock()?;
+        // Check under the mount lock before creating any volume or key. A
+        // subsequent interactive setup can authorize a new profile normally.
+        if matches!(mode, OpenMode::Import)
+            && dir.join(SIGNED_OUT).try_exists()?
+            && !dir.join(MARKER).try_exists()?
+            && !dir.join("encrypted/gocryptfs.conf").try_exists()?
+        {
+            bail!("Telegram signed out. Run octogram setup to authorize this profile again.");
+        }
         let lease = lock_file(dir, ".users")?;
         let key = keys.join(format!(
             "{:x}.key",
@@ -242,7 +257,8 @@ impl Vault {
             );
             if !vault.cipher.join("gocryptfs.conf").try_exists()? {
                 ensure!(
-                    initialize && fs::read_dir(&vault.cipher)?.next().is_none(),
+                    !matches!(mode, OpenMode::Existing)
+                        && fs::read_dir(&vault.cipher)?.next().is_none(),
                     "No encrypted account. Run setup first"
                 );
                 if !vault.key.try_exists()? {
@@ -395,6 +411,17 @@ impl Drop for Vault {
 mod tests {
     use super::*;
     #[test]
+    fn signed_out_import_does_not_recreate_a_vault() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let keys = tempfile::tempdir()?;
+        File::create_new(dir.path().join(SIGNED_OUT))?;
+        assert!(Vault::acquire(dir.path(), keys.path(), OpenMode::Import).is_err());
+        assert!(!dir.path().join("encrypted").try_exists()?);
+        assert!(fs::read_dir(keys.path())?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn logout_is_scoped_and_restart_safe() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = private(dir.path().join("account-a"))?;
@@ -404,10 +431,10 @@ mod tests {
         fs::write(root.join("webhooks.sqlite3-wal"), "payload")?;
         fs::write(root.join("credentials.json"), "key")?;
         fs::write(root.join("keep.txt"), "unrelated")?;
-        let state = Storage::open(root.clone(), None, false)?;
+        let state = Storage::open(root.clone(), None, OpenMode::Existing)?;
         state.revoke.record();
         drop(state);
-        assert!(Storage::open(root.clone(), None, false).is_err());
+        assert!(Storage::open(root.clone(), None, OpenMode::Existing).is_err());
         assert!(root.join("keep.txt").exists() && sibling.join("sentinel").exists());
         for name in ["credentials.json", "webhooks.sqlite3-wal", "files", MARKER] {
             assert!(!root.join(name).try_exists()?);

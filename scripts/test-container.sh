@@ -121,7 +121,7 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     "${cli[@]}" --entrypoint /usr/bin/tar octogram -C /var/lib/octogram \
         --transform='s:^state:session:' -cf - state |
         gpg --no-options --homedir "$work/gnupg" --batch --pinentry-mode loopback \
-            --no-autostart --no-symkey-cache --passphrase-fd 3 --symmetric --cipher-algo AES256 \
+            --no-autostart --no-symkey-cache --passphrase-fd 3 --s2k-count 65011712 --symmetric --cipher-algo AES256 \
             --output "$work/session.tar.gpg" 3<"$work/session.key"
 fi
 token=$("${cli[@]}" octogram token create --name test --chat -42 --scope messages:read --expires 1h)

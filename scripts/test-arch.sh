@@ -17,7 +17,7 @@ sha256sum "$package" PKGBUILD | cmp - SHA256SUMS-arch
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export HOME="$work"
-unset OCTOGRAM_TDLIB OCTOGRAM_ACCOUNT OCTOGRAM_STATE_DIR
+unset XDG_STATE_HOME OCTOGRAM_TDLIB OCTOGRAM_ACCOUNT OCTOGRAM_STATE_DIR
 pacman -U --noconfirm "./$package"
 test -s /usr/lib/systemd/user/octogram.service
 test -s /usr/lib/octogram/libtdjson.so

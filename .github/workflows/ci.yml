@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       publish:
-        description: Publish or resume GitHub, VDM APT, GHCR and crates.io from main
+        description: Publish or resume GitHub, VDM packages, GHCR and crates.io from main
         type: boolean
         default: false
       crates_io:
@@ -60,6 +60,7 @@ jobs:
           bash tests/storage.sh
           sudo apt-get install -y gocryptfs
           bash tests/storage.sh --encrypted
+          bash tests/session.sh --encrypted
           bash tests/apt.sh
           bash tests/arch-registry.sh
           bash tests/github.sh
@@ -148,7 +149,7 @@ jobs:
         if: matrix.format == 'arch'
         run: |
           docker run --rm -v "$PWD:/work" -w /work archlinux:base-devel bash -euc '
-            pacman -Syu --noconfirm --needed base-devel gnupg tar ca-certificates openssl zlib
+            pacman -Syu --noconfirm --needed base-devel gnupg tar ca-certificates openssl openssl-3 zlib
             bash scripts/package-arch.sh'
       - name: Build and check the portable AppImage
         if: matrix.format == 'appimage'
@@ -245,7 +246,7 @@ jobs:
               skip "Cargo.toml is still at $version. Merge a version bump to publish, or use Run workflow to resume."
             fi
           fi
-          echo "Publishing OctoGram $version to GitHub, VDM APT, GHCR and crates.io." >> "$GITHUB_STEP_SUMMARY"
+          echo "Publishing OctoGram $version to GitHub, VDM packages, GHCR and crates.io." >> "$GITHUB_STEP_SUMMARY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   workspace:

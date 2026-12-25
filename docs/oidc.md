@@ -6,8 +6,7 @@ call the REST API with OAuth access tokens. Each subject needs a separate
 requested scope. The API never accepts an ID token.
 
 The operator must sign in to the intended Telegram account before issuing
-a grant. For named
-profiles, use the same `--account` on the service and all grant commands.
+a grant. For named profiles, use the same `--account` on the service and all grant commands.
 
 ## Configure the provider
 
