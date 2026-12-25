@@ -5,7 +5,7 @@ use crate::{
     read::{self, expired, short_lived},
     Telegram,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -182,6 +182,50 @@ fn validate(mut hooks: Vec<Hook>) -> Result<Vec<Hook>> {
         }
     }
     Ok(hooks)
+}
+
+/// Operators can offer a fixed set of signed chat event receivers at pairing.
+/// Never accept destinations, credentials or payload settings from a device.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ApplicationHooks(Vec<Hook>);
+
+impl ApplicationHooks {
+    pub fn from_file(path: &Path, chats: &[i64]) -> Result<Self> {
+        let input = config::read_private(path)?.context("Missing webhook configuration")?;
+        let hooks = parse(input.as_bytes())?;
+        ensure!(
+            !hooks.is_empty()
+                && hooks.iter().all(|h| {
+                    h.secret.is_some()
+                        && h.url.starts_with("https://")
+                        && h.payload == Payload::Event
+                        && h.chat
+                            .is_some_and(|c| chats.is_empty() || chats.contains(&c))
+                }),
+            "Application webhooks require signed HTTPS events for allowed chats"
+        );
+        Ok(Self(hooks))
+    }
+
+    pub fn origins(&self) -> Vec<String> {
+        let mut origins: Vec<_> = self
+            .0
+            .iter()
+            .filter_map(|h| reqwest::Url::parse(&h.url).ok())
+            .map(|url| url.origin().ascii_serialization())
+            .collect();
+        origins.sort();
+        origins.dedup();
+        origins
+    }
+
+    pub fn install(&self, root: &Path) -> Result<()> {
+        let stored = Subscriptions {
+            account_id: config::account_id(root)?,
+            hooks: self.0.clone(),
+        };
+        config::save_new(root, FILE, &serde_json::to_vec(&stored)?)
+    }
 }
 
 fn load(root: &Path) -> Result<Vec<Hook>> {

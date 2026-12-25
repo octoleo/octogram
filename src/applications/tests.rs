@@ -219,3 +219,47 @@ fn simultaneous_refresh_rotates_once_without_extending_device_lifetime() -> Resu
         .is_some());
     Ok(())
 }
+
+#[test]
+fn notifications_follow_one_installation_and_never_expose_account_details() -> Result<()> {
+    let (_dir, r, _) = fixture()?;
+    let path = r.dir.join("receivers.json");
+    let hooks = json!([{"name":"alerts","url":"https://example.org/private-notice",
+        "secret":"0123456789abcdef0123456789abcdef","chat":-42}]);
+    config::save_new(&r.dir, "receivers.json", &serde_json::to_vec(&hooks)?)?;
+    cli(&r, &format!("update reader --name Reader --public --chat -42 --scope messages:read,events:read --webhooks {}",path.display()))?;
+    let (mut p, open) = r.policy("reader")?.unwrap();
+    let metadata = p.metadata(open);
+    assert_eq!(metadata["webhook_origins"], json!(["https://example.org"]));
+    assert!(!metadata.to_string().contains("private-notice"));
+    let device = connect(&r, &p)?;
+    let root = Profile::existing(&r.base, &device.device_id)?.state()?;
+    let config: serde_json::Value =
+        serde_json::from_str(&config::read_private(&root.join("webhooks.json"))?.unwrap())?;
+    assert_eq!(config["account_id"], 7);
+    assert_eq!(config["hooks"][0]["payload"], "event");
+    let grant = super::NotificationGrant::load(&root, 7)?.unwrap();
+    assert!(grant.active()?);
+    assert!(!super::NotificationGrant::load(&root, 8)?
+        .unwrap()
+        .active()?);
+    let event = br#"{"chat_id":"-42","type":"new","message_ids":["13"],"event_id":"a"}"#;
+    let body: serde_json::Value = serde_json::from_slice(&grant.event(event)?)?;
+    assert_eq!(body["device_id"], device.device_id);
+    assert!(!body.to_string().contains("account_id"));
+    assert!(grant
+        .event(br#"{"chat_id":"-42","message":"private"}"#)
+        .is_err());
+    p.webhooks = None;
+    let other = connect(&r, &p)?;
+    let other_root = Profile::existing(&r.base, &other.device_id)?.state()?;
+    assert!(!other_root.join("webhooks.json").exists());
+    assert!(!super::NotificationGrant::load(&other_root, 7)?
+        .unwrap()
+        .active()?);
+    cli(&r, "pause reader")?;
+    assert!(grant.active()?);
+    r.revoke(&device.device_id)?;
+    assert!(!grant.active()?);
+    Ok(())
+}

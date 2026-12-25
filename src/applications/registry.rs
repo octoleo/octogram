@@ -77,6 +77,9 @@ pub struct Registration {
     max_devices: u32,
     #[arg(long, default_value = "90d")]
     lifetime: humantime::Duration,
+    /// Private JSON file with pre-approved signed event webhooks (client opt-in).
+    #[arg(long)]
+    webhooks: Option<PathBuf>,
     /// Accept Telegram QR login only.
     #[arg(long)]
     qr_only: bool,
@@ -96,6 +99,7 @@ pub(super) struct Policy {
     pub max_devices: u32,
     pub lifetime: u64,
     pub qr_only: bool,
+    pub webhooks: Option<crate::webhooks::ApplicationHooks>,
 }
 
 impl Policy {
@@ -124,6 +128,7 @@ impl Policy {
             "revision":self.revision, "registration_open":open,
             "enrollment":if self.oauth_client_id.is_some(){"oauth"}else if self.keys.is_empty(){"public"}else{"registered_keys"},
             "oauth_client_id":self.oauth_client_id,
+            "webhook_origins":self.webhooks.as_ref().map(|h| h.origins()).unwrap_or_default(),
             "allowed":self.scopes,"denied":denied,
             "chat_selection":if self.chats.is_empty(){"all"}else{"selected"},
             "methods":if self.qr_only{vec!["qr"]}else{vec!["qr","phone"]},
@@ -159,7 +164,7 @@ impl Registry {
               device TEXT PRIMARY KEY, client TEXT NOT NULL REFERENCES apps(client),
               revision TEXT NOT NULL, thumbprint TEXT NOT NULL, expires INTEGER NOT NULL,
               account INTEGER, access BLOB UNIQUE, access_until INTEGER, refresh BLOB UNIQUE,
-              revoked INTEGER NOT NULL DEFAULT 0);
+              notifications INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0);
            CREATE INDEX IF NOT EXISTS devices_client ON devices(client);
            CREATE INDEX IF NOT EXISTS devices_retire ON devices(revoked,expires);",
         )?;
@@ -260,7 +265,17 @@ impl Registry {
             reg.all_chats == chats.is_empty() && chats.len() <= 1000,
             "Choose all chats or 1–1000 chat IDs"
         );
+        let webhooks = if let Some(path) = reg.webhooks {
+            ensure!(
+                scopes.iter().any(|s| s == "events:read"),
+                "Application webhooks require events:read"
+            );
+            Some(crate::webhooks::ApplicationHooks::from_file(&path, &chats)?)
+        } else {
+            None
+        };
         let p = Policy {
+            webhooks,
             client_id: reg.client_id,
             name: reg.name,
             description: reg.description,

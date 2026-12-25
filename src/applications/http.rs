@@ -247,6 +247,8 @@ async fn metadata(State(s): State<Service>, Path(id): Path<String>) -> Output {
 struct Start {
     method: String,
     revision: String,
+    #[serde(default)]
+    webhooks: bool,
 }
 
 async fn pair(
@@ -261,6 +263,14 @@ async fn pair(
         .blocking(move |r| r.policy(&id))
         .await?
         .ok_or(Error::NotFound)?;
+    let mut p = p;
+    if start.webhooks {
+        if p.webhooks.is_none() {
+            return Err(Error::Invalid);
+        }
+    } else {
+        p.webhooks = None;
+    }
     let key = if let Some(client) = &p.oauth_client_id {
         let token = crate::auth::bearer(&headers)?;
         let key = proof::verify(

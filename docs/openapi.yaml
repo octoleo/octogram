@@ -84,6 +84,9 @@ paths:
         or registered-key enrollment. For oauth, also supply an issuer bearer
         token with applications:pair and bind its hash in the proof (ath).
         Use the same installation key throughout pairing and later requests.
+        Before enabling webhooks, show the user all webhook_origins and obtain
+        their consent. Only the operator can configure receivers. Requesting
+        webhooks when no receiver is configured returns HTTP 400.
       security:
         - deviceProof: []
         - enrollmentBearer: []
@@ -99,6 +102,10 @@ paths:
               properties:
                 method: {type: string, enum: [phone, qr]}
                 revision: {type: string, minLength: 1}
+                webhooks:
+                  type: boolean
+                  default: false
+                  description: Opt this device into signed event notifications for allowed chats.
       responses:
         '200':
           description: A temporary credential for next and cancel. The times are in seconds.
@@ -962,7 +969,11 @@ webhooks:
       summary: Receive an operator-configured HTTPS notification
       description: |
         Configure subscriptions and optional receiver credentials using
-        octogram webhook configure. A retry keeps the same delivery ID.
+        octogram webhook configure. Applications use operator-configured
+        receivers and require opt-in at pairing. These deliveries always
+        include a signature and device_id. They contain only event metadata
+        for allowed chats and never include message bodies or Telegram
+        account IDs. A retry keeps the same delivery ID.
         See webhooks.md for signing and retry semantics.
       security:
         - {}
@@ -978,7 +989,7 @@ webhooks:
           schema: {type: integer, minimum: 0}
         - in: header
           name: X-Octogram-Signature
-          description: HMAC-SHA256 of timestamp.delivery.rawBody when a signing secret is configured.
+          description: HMAC-SHA256 of timestamp.delivery.rawBody. Required for Applications and any other signed subscription.
           schema: {type: string, pattern: '^sha256=[0-9a-f]{64}$'}
       requestBody:
         required: true
@@ -987,10 +998,17 @@ webhooks:
             schema:
               type: object
               required: [type, chat_id, message_ids]
+              if: {required: [device_id]}
+              then:
+                required: [event_id]
+                propertyNames: {enum: [device_id, event_id, type, chat_id, message_ids, reason]}
               properties:
+                device_id: {type: string, pattern: '^dev_[A-Za-z0-9_-]{43}$', description: Opaque device identifier for Application deliveries.}
+                event_id: {type: string, pattern: '^[0-9a-f]{32}$'}
                 type: {type: string, enum: [new, edited, deleted, resync]}
                 chat_id: {$ref: '#/components/schemas/ChatId'}
                 message_ids: {type: array, items: {$ref: '#/components/schemas/PositiveId'}}
+                reason: {type: string, enum: [restart, stream_interrupted, capacity], description: Cause of a resync notice.}
                 message: {$ref: '#/components/schemas/Message'}
                 message_unavailable: {type: boolean, const: true}
       responses:
@@ -1214,7 +1232,7 @@ components:
     Application:
       type: object
       required: [client_id, name, description, revision, registration_open, enrollment,
-        allowed, denied, chat_selection, methods, token_type, proof_alg,
+        allowed, denied, chat_selection, webhook_origins, methods, token_type, proof_alg,
         device_lifetime, session_location, secret_chats]
       properties:
         client_id: {type: string, pattern: '^[A-Za-z0-9_-]{1,64}$'}
@@ -1250,6 +1268,11 @@ components:
           type: string
           enum: [all, selected]
           description: The public policy omits specific chat IDs.
+        webhook_origins:
+          type: array
+          uniqueItems: true
+          description: HTTPS origins of notification receivers, empty when unavailable. Endpoint paths and credentials stay private.
+          items: {type: string, format: uri, pattern: '^https://[^/?#@\s]+$'}
         methods:
           type: array
           minItems: 1

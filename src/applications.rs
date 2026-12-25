@@ -116,7 +116,7 @@ pub(crate) fn is_device(dir: &Path) -> bool {
     dir.join(MARKER).exists()
 }
 
-pub(crate) fn worker_credentials(root: &Path) -> Result<Option<config::Credentials>> {
+fn device_registry(root: &Path) -> Result<Option<(Registry, String)>> {
     let dir = root.parent().context("Missing worker directory")?;
     let Some(id) = config::read_private(&dir.join(MARKER))? else {
         return Ok(None);
@@ -133,7 +133,60 @@ pub(crate) fn worker_credentials(root: &Path) -> Result<Option<config::Credentia
         base: base.to_owned(),
         dir: base.join("applications"),
     };
-    Ok(Some(registry.credentials(&id)?))
+    Ok(Some((registry, id)))
+}
+
+pub(crate) fn worker_credentials(root: &Path) -> Result<Option<config::Credentials>> {
+    device_registry(root)?
+        .map(|(registry, id)| registry.credentials(&id))
+        .transpose()
+}
+
+/// Check enrollment immediately before each notification, including retries.
+/// Token rotation has no effect on an installation's notification preference.
+#[derive(Clone)]
+pub(crate) struct NotificationGrant {
+    registry: Registry,
+    device: String,
+    account: i64,
+}
+
+impl NotificationGrant {
+    pub fn load(root: &Path, account: i64) -> Result<Option<Self>> {
+        let Some((registry, device)) = device_registry(root)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            registry,
+            device,
+            account,
+        }))
+    }
+
+    pub fn active(&self) -> Result<bool> {
+        Ok(self.registry.db()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices d JOIN apps a ON d.client=a.client AND d.revision=a.revision
+             WHERE d.device=?1 AND d.account=?2 AND d.notifications=1 AND d.revoked=0
+             AND d.expires>unixepoch() AND a.status!='disabled')",
+            rusqlite::params![self.device,self.account], |r|r.get(0))?)
+    }
+
+    pub fn event(&self, body: &[u8]) -> Result<Vec<u8>> {
+        let mut payload: serde_json::Value = serde_json::from_slice(body)?;
+        ensure!(
+            payload.is_object()
+                && payload.get("chat_id").is_some()
+                && payload
+                    .as_object()
+                    .is_some_and(|fields| fields.keys().all(|k| matches!(
+                        k.as_str(),
+                        "type" | "chat_id" | "message_ids" | "event_id" | "reason"
+                    ))),
+            "Unexpected application webhook payload"
+        );
+        payload["device_id"] = serde_json::json!(self.device);
+        Ok(serde_json::to_vec(&payload)?)
+    }
 }
 
 /// Private child process. No credential ever appears in argv.

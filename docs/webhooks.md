@@ -5,7 +5,12 @@ send changes from one chat to several receivers, each with its own credentials
 and payload policy. A separate opt-in subscription receives permitted updates
 across the signed-in account. Only the operator CLI can configure destinations.
 
-Complete `setup` or `login` first. For a named account, use the same account
+For [Application notifications](applications.md#optional-webhook-notifications),
+supply signed HTTPS event receivers when registering the application.
+The client can opt in to these receivers at pairing. Application deliveries
+include a device identifier and only the allowed chat event metadata.
+
+For operator-managed accounts, complete `setup` or `login` first. For a named account, use the same account
 selection on every command, for example `octogram --account work webhook list`.
 The service verifies the Telegram user ID on both the saved configuration and
 the delivery database. Copying files between accounts will fail that check.

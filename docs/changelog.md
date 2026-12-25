@@ -10,6 +10,8 @@
   credentials and session on the server.
 - Use the existing REST routes with per-device proof of key possession and
   rotating credentials. Revoke one device without signing out the other devices.
+- Offer signed event notifications to operator-approved HTTPS receivers.
+  The client can opt in when pairing. Existing live event streams remain available.
 - Report visible messages through `POST /v1/chats/{id}/viewed` with
   `messages:read` and `messages:view`. Existing 0.4.0 tokens keep their original
   scopes, including tokens issued with `--all-scopes`. Grant the new scope

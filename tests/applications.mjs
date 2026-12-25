@@ -1,9 +1,10 @@
 // End-to-end pairing with a local TDLib fixture. No Telegram or identity provider required.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { deviceKey, proof, publicOrigin, thumbprint } from './dpop.mjs';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -22,10 +23,14 @@ const password = 'fixture-password';
 const email = 'test@example.invalid';
 const reader = '/v1/applications/reader';
 const digest = '/v1/applications/digest';
+const receiver = {
+  name: 'notify', url: 'https://example.org/private-notice', chat: -42, secret: randomBytes(32).toString('hex')
+};
 let manager, closed, logs, origin;
 
 function checkPrivacy(text) {
-  for (const secret of [credentials.TELEGRAM_API_HASH, phone, password, email, 'private-number', 'private-email', 'private-hint', 'private-error-details']) {
+  for (const secret of [credentials.TELEGRAM_API_HASH, phone, password, email, receiver.secret,
+    '/private-notice', 'private-number', 'private-email', 'private-hint', 'private-error-details']) {
     assert(!text.includes(secret), 'private fixture data appeared in logs or an HTTP response');
   }
 }
@@ -36,6 +41,26 @@ function cli(args, extra = {}) {
   });
   checkPrivacy(output);
   return output.trim();
+}
+
+function registerReader() {
+  const file = join(home, 'receivers.json');
+  const scopes = 'chats:read,messages:read,messages:view,events:read,media:read';
+  function create(hook, allowed = scopes) {
+    writeFileSync(file, JSON.stringify([hook]), { mode: 0o600 });
+    cli(['application', 'create', 'reader', '--name', 'Reader', '--public', '--chat', '-42',
+      '--scope', allowed, '--webhooks', file]);
+  }
+  for (const [reason, changes, allowed] of [
+    ['ungranted chat', { chat: 314 }],
+    ['unsigned receiver', { secret: undefined }],
+    ['account-wide updates', { chat: undefined, account_updates: true }],
+    ['message content', { payload: 'message' }],
+    ['missing events:read', {}, 'messages:read']
+  ]) {
+    assert.throws(() => create({ ...receiver, ...changes }, allowed), err => err.status === 1, reason);
+  }
+  create(receiver);
 }
 
 async function start(mode, enabled = true) {
@@ -210,8 +235,7 @@ async function verify() {
   execFileSync('cc', ['-shared', '-fPIC', '-pthread', '-Wall', '-Wextra', '-Werror',
     join(root, 'tests/tdjson.c'), '-o', fixture]);
   cli(['application', 'credentials'], credentials);
-  cli(['application', 'create', 'reader', '--name', 'Reader', '--public', '--chat', '-42',
-    '--scope', 'chats:read,messages:read,messages:view,events:read,media:read']);
+  registerReader();
   const digestKey = deviceKey();
   cli(['application', 'create', 'digest', '--name', 'Digest', '--key-thumbprint', thumbprint(digestKey), '--chat', '-42',
     '--scope', 'chats:read,messages:read']);
@@ -225,6 +249,7 @@ async function verify() {
   const info = await request(reader);
   assert.equal(info.client_id, 'reader');
   assert.equal(info.name, 'Reader');
+  assert.deepEqual(info.webhook_origins, ['https://example.org']);
   assert(info.allowed.includes('messages:read') && info.denied.includes('messages:send'));
   assert(!info.chat_ids && !info.profile && !info.keys && !info.api_id);
   cli(['application', 'create', 'gated', '--name', 'Gated', '--oauth-client-id', 'trusted',
@@ -239,6 +264,8 @@ async function verify() {
 
   const first = await pairDevice(reader, 'phone');
   await permissions(first);
+  // The operator's configuration alone must never subscribe this device.
+  assert(!existsSync(join(stateDir, 'managed', first.device_id, 'state', 'webhooks.json')));
   const current = await rotate(first);
   console.log('Applications - phone, retry, password, signed API and refresh verified');
 
@@ -271,6 +298,9 @@ async function verify() {
   assert.equal(registered.enrollment, 'registered_keys');
   await request(digest + '/pair', {
     body: { method: 'phone', revision: registered.revision }, key: deviceKey(), expected: 403
+  });
+  await request(digest + '/pair', {
+    body: { method: 'phone', revision: registered.revision, webhooks: true }, key: digestKey, expected: 400
   });
   const other = await pairDevice(digest, 'phone', { key: digestKey, withEmail: true });
   const otherPath = await history(other);

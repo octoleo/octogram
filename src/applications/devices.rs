@@ -76,6 +76,9 @@ impl Registry {
             !profile.enabled()? && root.join("db").is_dir() && self.pending(device)?,
             "Pairing expired"
         );
+        if let Some(hooks) = &p.webhooks {
+            hooks.install(&root)?;
+        }
         let deadline = now() + p.lifetime;
         let tokens = Tokens::new(deadline);
         Store::open(&root)?.bind_device(
@@ -86,10 +89,10 @@ impl Registry {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(tx.execute(
-            "UPDATE devices SET account=?1,access=?2,access_until=?3,refresh=?4,expires=?5
+            "UPDATE devices SET account=?1,access=?2,access_until=?3,refresh=?4,expires=?5,notifications=?9
              WHERE device=?6 AND client=?7 AND revision=?8 AND revoked=0 AND account IS NULL
              AND expires>unixepoch() AND EXISTS(SELECT 1 FROM apps WHERE client=?7 AND revision=?8 AND status='open')",
-             params![user,digest(&tokens.access),tokens.until,digest(&tokens.refresh),deadline,device,p.client_id,p.revision])?==1,
+             params![user,digest(&tokens.access),tokens.until,digest(&tokens.refresh),deadline,device,p.client_id,p.revision,p.webhooks.is_some()])?==1,
              "Pairing invalidated");
         profile.enable(user)?;
         tx.commit()?;

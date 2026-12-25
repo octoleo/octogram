@@ -66,6 +66,52 @@ when rotating credentials. For unattended provisioning, supply
 `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` to the credentials command only.
 Each installation gets a separate database key.
 
+## Optional webhook notifications
+
+A client can always use live event streams when permitted. If an application
+also runs an HTTPS notification backend, the operator can preconfigure
+[webhooks](webhooks.md) once. Put a JSON array of subscriptions in a private
+file (mode 0600) using the existing webhook format. Every subscription must
+use an allowed chat, an HTTPS receiver, a signing secret and event-only
+payloads. Neither account-wide subscriptions nor message bodies are allowed.
+Include both `messages:read` and `events:read` in the grant.
+
+For example, the following registers a separate app with an operator-managed
+receiver. Supply a unique shared secret from your secret store. The temporary
+input file is removed after OctoGram saves the policy.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  file=$(mktemp)
+  trap 'rm -f "$file"' EXIT
+  read -rp 'Signed chat ID: ' chat
+  read -rp 'HTTPS receiver URL: ' receiver
+  read -rsp 'Receiver signing secret: ' secret
+  printf '\n'
+  printf '%s\n' "$receiver" "$secret" | jq -Rn --argjson chat "$chat" '
+    [inputs] as $v |
+    [{name:"notice",chat:$chat,url:$v[0],secret:$v[1],
+      events:["new","edited","deleted"]}]' >"$file"
+  octogram application create alerts --name Alerts --public --chat "$chat" \
+    --scope messages:read,events:read --webhooks "$file"
+)
+```
+
+The public registration lists only the HTTPS receiver origins in
+`webhook_origins`. Before opting in, tell users which origins receive event
+metadata. A device requests delivery by including `"webhooks":true` in
+`/pair`. Omission or false leaves notifications off. With no registered
+receivers, true returns 400. The client cannot submit a callback address.
+
+Each signed event includes the opaque `device_id`, `event_id`, event type,
+chat ID and message IDs. A resync notice can include a reason. Receivers
+verify the [signature](webhooks.md) and deduplicate retries. OctoGram
+checks device authorization again before delivery. The webhook contains
+no API grant, message text or separate Telegram account identifier.
+Revoke and re-pair to change the device's notification preference.
+
 ## Enable the managed listener
 
 Pairing is off by default. Configure the exact external HTTPS origin without
@@ -140,7 +186,8 @@ Use JSON and `Content-Type: application/json` for all POSTs. The following
 operations share the prefix `/v1/applications/reader`.
 
 1. Send `POST /pair` with `method` set to `qr` or `phone` and `revision`
-   copied from the accepted metadata. Only OAuth enrollment requires
+   copied from the accepted metadata. Include `webhooks` only for an explicit
+   [notification preference](#optional-webhook-notifications). Only OAuth enrollment requires
    Authorization here, using the provider's bearer access token. An ordinary
    OctoGram API grant cannot start enrollment. Expect `state: starting`,
    `pairing_token`, `expires_in` (600 seconds) and `interval` (1 second).
