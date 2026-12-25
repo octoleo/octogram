@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Register the shared, signed VDM Ubuntu feed for this organization.
+# Register the shared, signed VDM APT feed for this organization.
 set -euo pipefail
 
 fail() {
@@ -10,10 +10,10 @@ fail() {
 ((EUID == 0)) || fail 'Run this script as root.'
 # shellcheck source=/dev/null
 source /etc/os-release
-[[ ${ID:-} == ubuntu && $(dpkg --print-architecture) == amd64 ]] || fail 'Ubuntu amd64 is required.'
-case "${VERSION_ID:-}/${VERSION_CODENAME:-}" in
-    24.04/noble | 26.04/resolute) suite=$VERSION_CODENAME ;;
-    *) fail 'Supported Ubuntu releases are 24.04 (noble) and 26.04 (resolute).' ;;
+[[ $(dpkg --print-architecture) == amd64 ]] || fail 'An amd64 installation is required.'
+case "${ID:-}/${VERSION_ID:-}/${VERSION_CODENAME:-}" in
+    ubuntu/24.04/noble | ubuntu/26.04/resolute | debian/13/trixie) suite=$VERSION_CODENAME ;;
+    *) fail 'Supported releases are Ubuntu 24.04 (noble), Ubuntu 26.04 (resolute) and Debian 13 (trixie).' ;;
 esac
 
 origin=${VDM_PACKAGES_URL:-https://get.vastdevelopmentmethod.com}

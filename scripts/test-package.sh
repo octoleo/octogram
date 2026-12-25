@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Use only in a disposable Ubuntu environment. Exercise both delivery formats offline
+# Use only in a disposable Ubuntu or Debian environment. Exercise both delivery formats offline
 # with respect to Telegram and the configured identity provider.
 set -euo pipefail
 cd "$(dirname "$0")/../dist"
 case ${1:-} in
-    24.04|26.04) suite="ubuntu$1" ;;
-    *) echo "Usage: bash scripts/test-package.sh 24.04|26.04" >&2; exit 2 ;;
+    24.04|26.04) distro=ubuntu ;;
+    13) distro=debian ;;
+    *) echo "Usage: bash scripts/test-package.sh 24.04|26.04|13" >&2; exit 2 ;;
 esac
+suite="$distro$1"
 
 # shellcheck source=/dev/null
 source /etc/os-release
-if [[ $EUID != 0 || $ID != ubuntu || $VERSION_ID != "$1" ]]; then
-    echo "Run as root in a disposable Ubuntu $1 container." >&2
+if [[ $EUID != 0 || $ID != "$distro" || $VERSION_ID != "$1" ]]; then
+    echo "Run as root in a disposable $distro $1 container." >&2
     exit 1
 fi
 if dpkg-query --show octogram >/dev/null 2>&1 || [[ -e /usr/bin/octogram || -e /usr/lib/octogram ]]; then
@@ -53,13 +55,21 @@ smoke() {
 apt-get install -y --no-install-recommends "./$deb"
 test -s /usr/lib/systemd/user/octogram.service
 test -s /usr/lib/octogram/libtdjson.so
+test -x /usr/bin/octogram-session-setup
+bash -n /usr/bin/octogram-session-setup
+gpg --version >/dev/null
+openssl version
+tar --version | grep -F 'GNU tar'
 smoke /usr/bin/octogram "$work/installed"
 apt-get purge -y octogram
-[[ ! -e /usr/bin/octogram && ! -e /usr/lib/octogram/libtdjson.so && ! -e /usr/lib/systemd/user/octogram.service ]]
+[[ ! -e /usr/bin/octogram && ! -e /usr/bin/octogram-session-setup &&
+    ! -e /usr/lib/octogram/libtdjson.so && ! -e /usr/lib/systemd/user/octogram.service ]]
 
 # The runtime dependencies remain installed, but the archive must supply its own TDLib.
 mkdir "$work/archive"
 tar -C "$work/archive" -xzf "${deb%.deb}.tar.gz"
 test -s "$work/archive/lib/libtdjson.so"
+test -x "$work/archive/scripts/session-setup.sh"
+bash -n "$work/archive/scripts/session-setup.sh"
 smoke "$work/archive/octogram" "$work/standalone"
 echo "Verified OctoGram $version archive, installation and purge on $suite."

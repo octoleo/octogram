@@ -43,6 +43,7 @@ jobs:
       - name: Exercise local and provider access, TDLib mappings and REST routes
         run: |
           bash scripts/check-schema.sh
+          bash -n scripts/session-setup.sh
           bash -n scripts/live-setup.sh
           bash -n scripts/live-test.sh
           node --check tests/live.mjs
@@ -62,22 +63,24 @@ jobs:
           cargo package --locked --no-verify
 
   package:
-    name: Ubuntu ${{ matrix.ubuntu }} amd64
+    name: Build ${{ matrix.suite }} amd64
     runs-on: ubuntu-24.04
-    needs: test
     timeout-minutes: 115
     strategy:
       fail-fast: false
       matrix:
-        ubuntu: ['24.04', '26.04']
+        include:
+          - {suite: ubuntu24.04, release: '24.04', image: 'ubuntu:24.04'}
+          - {suite: ubuntu26.04, release: '26.04', image: 'ubuntu:26.04'}
+          - {suite: debian13, release: '13', image: 'debian:trixie-slim'}
     container:
-      image: ubuntu:${{ matrix.ubuntu }}
+      image: ${{ matrix.image }}
     defaults:
       run:
         shell: bash
     env:
       DEBIAN_FRONTEND: noninteractive
-      RELEASE: ${{ matrix.ubuntu }}
+      RELEASE: ${{ matrix.release }}
     steps:
       - name: Install native build tools
         run: |
@@ -91,11 +94,11 @@ jobs:
           curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup.sh
           sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable --no-modify-path
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Restore native library built for this Ubuntu suite
+      - name: Restore native library built for this distribution
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.local/lib/octogram
-          key: tdjson-${{ matrix.ubuntu }}-${{ runner.arch }}-${{ hashFiles('scripts/build-tdlib.sh') }}
+          key: tdjson-${{ matrix.release }}-${{ runner.arch }}-${{ hashFiles('scripts/build-tdlib.sh') }}
       - name: Compile TDLib and run the native JSON test without credentials
         run: |
           OCTOGRAM_TDLIB="$(CMAKE_BUILD_PARALLEL_LEVEL=3 bash scripts/build-tdlib.sh)"
@@ -110,7 +113,7 @@ jobs:
           bash scripts/test-package.sh "$RELEASE"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: octogram-ubuntu${{ matrix.ubuntu }}-amd64
+          name: octogram-${{ matrix.suite }}-amd64
           path: dist/*
           if-no-files-found: error
 
@@ -156,7 +159,7 @@ jobs:
 
   release_plan:
     name: Check release version
-    needs: container
+    needs: [test, container]
     if: >-
       github.repository == 'octoleo/octogram' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
@@ -199,9 +202,9 @@ jobs:
 
   workspace:
     name: Packaged CLI and API
-    needs: [container, release_plan]
+    needs: [test, container, release_plan]
     if: >-
-      !cancelled() && needs.container.result == 'success' &&
+      !cancelled() && needs.test.result == 'success' && needs.container.result == 'success' &&
       (needs.release_plan.result == 'success' || needs.release_plan.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 22
@@ -409,10 +412,10 @@ jobs:
 
   crates_io:
     name: Publish and verify the Rust crate
-    needs: [container, release]
+    needs: [test, container, release]
     if: >-
       github.repository == 'octoleo/octogram' && github.ref == 'refs/heads/main' &&
-      !cancelled() && needs.container.result == 'success' &&
+      !cancelled() && needs.test.result == 'success' && needs.container.result == 'success' &&
       (needs.release.result == 'success' ||
        (github.event_name == 'workflow_dispatch' && inputs.crates_io && !inputs.publish))
     runs-on: ubuntu-24.04
