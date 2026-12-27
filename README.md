@@ -8,6 +8,12 @@ Give a PHP script or JavaScript service read-only access to one Telegram feed, o
 
 **Ubuntu 24.04, Ubuntu 26.04 or Debian 13, amd64.** Use the OctoLeo VDM feed. If you already receive OctoVault or JoomChecker from this feed, run the following commands. Otherwise [add the signing key and repository once](docs/apt.md#add-the-repository-once).
 
+Keep a single OctoLeo entry in `/etc/apt/sources.list.d/`. To avoid requests
+for the `i386` index, check its format and keep the suite and keyring unchanged.
+
+- In a `.sources` file, add `Architectures: amd64` above `Signed-By:` if missing.
+- In `gitea.list`, put `arch=amd64` before `signed-by=` inside the brackets on the OctoLeo line.
+
 ```bash
 sudo apt update
 sudo apt install octogram

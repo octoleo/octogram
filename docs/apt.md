@@ -90,7 +90,23 @@ may share the source and keyring. Removing the package leaves your user data
 in place. To retire the session, also end it in Telegram under **Settings →
 Devices**.
 
-If the package has no candidate, check the suite and architecture with
-`cat /etc/apt/sources.list.d/vdm-octoleo.sources` and `dpkg --print-architecture`.
+## Check the APT source
+
+If APT skips `main/binary-i386/Packages` or shows no candidate, locate the active entry.
+
+```bash
+dpkg --print-architecture
+grep -nHF 'get.vastdevelopmentmethod.com/api/packages/octoleo/debian' \
+    /etc/apt/sources.list /etc/apt/sources.list.d/*.{list,sources} 2>/dev/null
+```
+
+Keep a single OctoLeo entry in `/etc/apt/sources.list.d/`. To avoid requests
+for the `i386` index, check its format and keep the suite and keyring unchanged.
+
+- In a `.sources` file, add `Architectures: amd64` above `Signed-By:` if missing.
+- In `gitea.list`, put `arch=amd64` before `signed-by=` inside the brackets on the OctoLeo line.
+
+Check that the suite matches your release, then run `sudo apt update`.
+
 If APT reports a signing error, confirm the fingerprint before updating the
 keyring. Keep signature verification enabled.
